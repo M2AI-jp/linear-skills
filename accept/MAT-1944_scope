@@ -1,0 +1,3 @@
+#!/bin/sh
+# Issue ID を名前に持つブランチが、ほかのモジュールのディレクトリ（入れ子なら、いちばん長く一致するもの）のファイルを変えると、harness status がその Issue ID とパスを同じ1行で名指しし、停止の門がそのセッションを止める。自分のモジュールの中、どのモジュールにも属さない場所、つなぎと Milestone の無い Issue、main に入ったブランチは名指ししない
+python3 -m unittest -q tests.test_scope || exit 1

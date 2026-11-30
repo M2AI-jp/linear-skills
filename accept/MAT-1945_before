@@ -1,0 +1,3 @@
+#!/bin/sh
+# Done でアーカイブされていない Issue の受入が、実装の前の版（main の第1親の並びで Issue ID を書いた最初の commit の第1親。マージなら、その前の main）でも緑だったら、harness status がその Issue ID と版の短い commit を同じ1行で名指しする。実装の前に赤だったもの、Issue ID を書いた commit の無い確定仕様、アーカイブ済み、前の版に受入が無いものは名指ししない。同じ版は1回だけ走らせ、フックの待つ時間に走り続けている main の受入を止めない
+python3 -m unittest -q tests.test_before || exit 1
