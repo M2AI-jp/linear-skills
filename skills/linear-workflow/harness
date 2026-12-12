@@ -361,23 +361,23 @@ def accept_run(repo, sha, command=None, tree=None):
     return {"results": results}
 
 
-def accept_at(repo, sha, fresh=False, wait=None, historical=False):
+def accept_at(repo, sha, fresh=False, wait=None):
     """同じ版の実行を共有する。フックだけは待つ時間を限る。"""
     def left():
         for home in repo.places():
             hit = load(os.path.join(home, "accept", sha + ".json"))
             if isinstance(hit, dict) and ("results" in hit or hit.get("absent")):
                 return hit
-    if historical and wait == 0:
+    # 実装前の版と gate が見る版も、実行中の印は同じ SHA で共有する。
+    # main 以外は一時クローンを使い、main の移動で止める対象から外す。
+    isolated = sha != repo.sha
+    if isolated and wait == 0:
         # フックの時間を使い切ったあとも、結果が残っている版は名指しできる。
         return left() or {"pending": True}
     if not repo.store:
         return left() or {"error": "受入を走らせる場所が無い（.git にも、その外にも書けない）"}
     folder = os.path.join(repo.store, "accept")
     cache = os.path.join(folder, sha + ".json")
-    if historical:
-        # main が動いたときに止める実行とは印を分ける。結果は版ごとに共有する。
-        folder = os.path.join(folder, sha)
     os.makedirs(folder, exist_ok=True)
     # 置き場自体をロックする。終わった印のファイルは残さない。
     lock = os.open(folder, os.O_RDONLY)
@@ -397,7 +397,7 @@ def accept_at(repo, sha, fresh=False, wait=None, historical=False):
             finally:
                 mark.close()
 
-        for name in os.listdir(folder):
+        for name in (() if isolated else os.listdir(folder)):
             if not name.endswith(".run") or name == sha + ".run":
                 continue
             path = os.path.join(folder, name)
@@ -408,6 +408,8 @@ def accept_at(repo, sha, fresh=False, wait=None, historical=False):
                     pass
                 continue
             old = load(path) or {}
+            if old.get("isolated"):
+                continue
             try:
                 os.kill(old["pid"], signal.SIGTERM)
                 for _ in range(150):
@@ -457,7 +459,8 @@ def accept_at(repo, sha, fresh=False, wait=None, historical=False):
             pid = os.fork()
             if pid == 0:
                 observer.close()
-                json.dump({"pid": os.getpid()}, mark)
+                run = {"pid": os.getpid(), "isolated": isolated}
+                json.dump(run, mark)
                 mark.flush()                # 番号を残してから、別の呼び出しに置き場を渡す。
                 os.close(lock)
                 os.setsid()
@@ -467,7 +470,7 @@ def accept_at(repo, sha, fresh=False, wait=None, historical=False):
                     os.close(null)
                 try:
                     try:
-                        if historical:
+                        if isolated:
                             with tempfile.TemporaryDirectory(dir=folder) as tree:
                                 result = accept_run(repo, sha, tree=tree)
                         else:
@@ -480,7 +483,7 @@ def accept_at(repo, sha, fresh=False, wait=None, historical=False):
                         os.replace(temporary, cache)
                     mark.seek(0)
                     mark.truncate()
-                    json.dump({"pid": os.getpid(), "result": result}, mark)
+                    json.dump({**run, "result": result}, mark)
                     mark.flush()
                 finally:
                     if os.path.exists(running):
@@ -792,11 +795,13 @@ def render(repo, entry, d):
             out.append(("待ち  " if n == 0 else "      ") + f"{i['id']} {i['title']}（{'、'.join(i['waits'])} 待ち）")
         if d["backlog"]:
             out.append(f"Backlog  {d['backlog']} 件（受入はまだ無い）")
+        if d.get("before_pending"):
+            out.append(f"実装前の受入  {d['before_pending']} 版が未確認。次の status で続きを確認する")
         if d["problems"]:
             out.append("食い違い")
             out += ["  " + text for _, text in d["problems"]]
             out.append("  直し方は " + guide(repo) + " の「引き直す」")
-        else:
+        elif not d.get("before_pending"):
             out.append("食い違い  なし")
     if entry.get("確認が要る"):
         out.append("確認が要る  " + entry["確認が要る"])
@@ -930,12 +935,12 @@ def built_reviews(repo, d):
     return out
 
 
-def green_before(repo, issues, deadline):
+def green_before(repo, d, deadline):
     """main に初めて ID が出た commit の第1親で、当時の入口から受入を走らせる。"""
-    done = {i["id"] for i in issues if i["type"] == "completed" and not i["archived"]}
+    done = {i["id"] for i in d["issues"] or [] if i["type"] == "completed" and not i["archived"]}
     if not done or not repo.sha:
         return
-    rc, log = repo.git("log", "--first-parent", "--reverse", "-z", "--format=%P%x00%B", repo.sha)
+    rc, log = repo.git("log", "--first-parent", "--reverse", "--no-show-signature", "-z", "--format=%P%x00%B", repo.sha)
     if rc:
         return
     fields = iter(log.split("\0"))
@@ -944,24 +949,30 @@ def green_before(repo, issues, deadline):
         for ident in re.findall(rf"(?<![A-Z0-9]){ID}", message.upper()):
             if ident in done:
                 done.remove(ident)
-                if parents:
-                    versions.setdefault(parents.split()[0], []).append(ident)
+                parent = parents.partition(" ")[0]
+                if len(parent) == len(repo.sha) and re.fullmatch(r"[0-9a-f]+", parent):
+                    versions.setdefault(parent, []).append(ident)
         if not done:
             break
+    d["before_pending"] = 0
     for sha, ids in versions.items():
         wait = None if deadline is None else max(0, deadline - time.monotonic())
-        acc = accept_at(repo, sha, wait=wait, historical=True)
+        acc = accept_at(repo, sha, wait=wait)
+        if acc.get("pending"):
+            d["before_pending"] += 1
+            continue
         results = acc.get("results", {})
         for ident in ids:
             if results.get(ident, {}).get("ok"):
-                yield "before:" + ident, f"{ident} 受入が実装の前（{sha[:7]}）から緑。実装を確かめられるか見直す"
+                d["problems"].append(("before:" + ident,
+                                      f"{ident} 受入が実装の前（{sha[:7]}）から緑。実装を確かめられるか見直す"))
 
 
 def cmd_status(repo, entry, hook, fresh):
     wait = TIMEOUT if hook.get("hook_event_name") else None
     deadline = time.monotonic() + wait if wait is not None else None
     d = derive(repo, entry, fresh, wait)
-    d["problems"].extend(green_before(repo, d["issues"] or [], deadline))
+    green_before(repo, d, deadline)
     text = render(repo, entry, d)
     path = session_file(repo, hook)
     if path and not d["linear"]:
