@@ -548,6 +548,48 @@ def work(repo, ident):
     return False, bool(named or repo.git("rev-list", "--branches", "--remotes", *grep)[1]), ""
 
 
+def scope_problems(repo, table, known):
+    """手元とリモート追跡で同じ越境があっても、Issue とパスの組ごとに1回だけ名指しする。"""
+    owners = {os.path.normpath(folder): name for name, folder in table.items() if folder}
+    owners.pop(".", None)
+    if not repo.sha or len(owners) < 2:
+        return
+    refs = repo.git("for-each-ref", "--no-merged=" + repo.sha, "--format=%(objectname) %(refname)",
+                    "refs/heads", "refs/remotes")[1]
+    if not refs:
+        return
+    tips = {}
+    for line in refs.split("\n"):
+        tip, ref = line.split(" ", 1)
+        branch = ref.split("/", 3 if ref.startswith("refs/remotes/") else 2)[-1]
+        for ident in re.findall(rf"(?<![A-Z0-9]){ID}", branch.upper()):
+            mine = known.get(ident, {}).get("milestone")
+            if mine in owners.values():
+                tips.setdefault(tip, {})[ident] = mine
+
+    seen = set()
+    for tip, issues in tips.items():
+        # テキストモードでは改行の違いや UTF-8 で読めない名前が潰れ、新しい越境を見落とす。
+        diff = subprocess.run(["git", "diff", "--no-renames", "--name-only", "-z", f"{repo.sha}...{tip}", "--"],
+                              cwd=repo.root, capture_output=True)
+        if diff.returncode:
+            continue
+        for raw in diff.stdout.split(b"\0"):
+            path = os.fsdecode(raw)
+            folder = os.path.dirname(path)
+            while folder and folder not in owners:
+                folder = os.path.dirname(folder)
+            if not folder:
+                continue
+            owner = owners[folder]
+            for ident, mine in issues.items():
+                if owner != mine and (ident, raw) not in seen:
+                    seen.add((ident, raw))
+                    shown = repr(path)[1:-1]
+                    yield (f"scope:{ident}:{shown}", f"{ident}「{mine}」のブランチが「{owner}」の {shown} を変えている。"
+                           "変更を戻すか、別のIssueに分ける")
+
+
 def derive(repo, entry, fresh=False, wait=None):
     d = {"problems": [], "front": [], "waiting": [], "backlog": 0, "linear": None, "issues": None}
     acc = accept_at(repo, repo.sha, fresh, wait) if repo.sha else {"error": "commit がまだ無い"}
@@ -686,6 +728,8 @@ def derive(repo, entry, fresh=False, wait=None):
     for name in project["milestones"]:
         if name not in table:
             P("module:" + name, f"Milestone「{name}」に対応するディレクトリが入口に無い")
+
+    d["problems"].extend(scope_problems(repo, table, known))
 
     # Project の状態
     opened = [i for i in issues if i["type"] in OPEN]
