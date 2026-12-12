@@ -40,6 +40,68 @@ class GateCommandTest(unittest.TestCase):
         self.assertIn("緑だった受入が赤になった", out)
         self.assertIn(DIFFERENT, out)
 
+    def test_a_rewritten_check_does_not_hide_a_regression(self):
+        w = self.w
+        w.write("app/main.txt", "v2\n")
+        w.write("accept/DEMO-1_check", "#!/bin/sh\ngrep -q v2 app/main.txt\n", True)
+        w.commit("v1 を壊し、受入も v2 に合わせる")
+        self.assertIn("緑 DEMO-1", w.run("accept")[1])
+        rc, out = w.run("gate", "main")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DEMO-1", out)
+
+    def shared_checks(self):
+        w = self.w
+        w.write("accept/lib.sh", 'expect() { grep -q "$1" app/main.txt; }\n')
+        for n in (1, 2):
+            w.write(f"accept/DEMO-{n}_check", f"#!/bin/sh\n. accept/lib.sh\nexpect v{n}\n", True)
+        return w.commit("同じ補助で v1 と v2 を確かめる")
+
+    def test_a_weakened_helper_cannot_turn_red_green_for_the_first_time(self):
+        w = self.w
+        before = self.shared_checks()
+        self.assertIn("赤 DEMO-2", w.run("accept")[1])
+        w.write("app/main.txt", "v1\nv3\n")
+        w.write("accept/lib.sh", "expect() { true; }\n")
+        w.commit("v2 を実装せず補助だけで通す")
+        self.assertIn("緑 DEMO-2", w.run("accept")[1])
+        rc, out = w.run("gate", before)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DEMO-2", out)
+
+    def test_a_real_fix_can_strengthen_the_helper_and_add_a_red_check(self):
+        w = self.w
+        before = self.shared_checks()
+        w.write("app/main.txt", "v1\nv2\n")
+        w.write("accept/lib.sh", 'expect() { grep -qx "$1" app/main.txt; }\n')
+        w.accept("DEMO-3", False)
+        w.commit("v2 を実装し、行全体を確かめ、次の受入を足す")
+        rc, out = w.run("gate", before)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("この版の受入  緑 2 ／ 赤 1（DEMO-3）", out)
+
+    def test_a_changed_command_cannot_discard_results_or_claim_an_unearned_green(self):
+        for cmd, ident in (("true", "DEMO-1"), (f"{base.HARNESS} accept | sed s/赤/緑/", "DEMO-2")):
+            with self.subTest(cmd=cmd):
+                self.command(cmd, "入口だけを変える")
+                rc, out = self.w.run("gate", "main")
+                self.assertEqual(rc, 1, out)
+                self.assertIn(ident, out)
+
+    def test_a_launcher_does_not_hide_a_changed_test_outside_accept(self):
+        w = self.w
+        w.write("accept/DEMO-1_check", "#!/bin/sh\nexec sh tests/list.sh\n", True)
+        w.write("tests/list.sh", "grep -q v1 app/main.txt\n")
+        before = w.commit("受入の中身は tests にある")
+        w.write("app/main.txt", "v2\n")
+        w.write("tests/list.sh", "exit 0\n")
+        w.commit("一覧を壊し、起動役を残す")
+        rc, out = w.run("gate", before)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DEMO-1", out)
+        self.assertIn("緑 DEMO-1", w.run("accept")[1])
+        self.assertEqual(w.git("status", "--porcelain"), "")
+
     def test_a_change_of_the_command_alone_is_let_through_and_said(self):
         self.command(f"HARNESS_TIMEOUT=60 {base.HARNESS} accept", "受入コマンドに上限を付ける")
         rc, out = self.w.run("gate", "main")
