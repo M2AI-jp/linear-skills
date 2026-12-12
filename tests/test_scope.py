@@ -6,6 +6,7 @@ Issue ID を名前に持つブランチが、ほかのモジュールのディ�
 """
 import json
 import os
+import re
 import unittest
 
 import tests.test_harness as base
@@ -52,10 +53,16 @@ class ScopeTest(unittest.TestCase):
                        self.issue("DEMO-5", "つなぎ", sha, review), self.issue("DEMO-6", None, sha, review),
                        self.issue("DEMO-7", "通知", sha, review),
                        base.issue("DEMO-0", "completed", "受入（見直し）: 受入の抜け道を挙げて直した https://example.com/review")]
-        with open(w.fixture, "w", encoding="utf-8") as f:
+        self.linear()
+
+    def linear(self, *started, milestones=MILESTONES):
+        for issue in self.issues:
+            if issue["identifier"] in started:
+                issue["state"] = {"name": "In Progress", "type": "started"}
+        with open(self.w.fixture, "w", encoding="utf-8") as f:
             json.dump({"issues": self.issues,
                        "project": {"id": "p1", "name": "デモ", "status": {"type": "started", "name": "started"},
-                                   "projectMilestones": {"nodes": [{"name": n} for n in MILESTONES]}}},
+                                   "projectMilestones": {"nodes": [{"name": n} for n in milestones]}}},
                       f, ensure_ascii=False)
 
     def issue(self, ident, milestone, sha, review):
@@ -63,12 +70,12 @@ class ScopeTest(unittest.TestCase):
         i["projectMilestone"] = {"name": milestone} if milestone else None
         return i
 
-    def branch(self, name, files):
-        """main から name のブランチを切り、files を変えて commit する（メッセージに Issue ID は書かない）。"""
+    def branch(self, name, files, message="変更"):
+        """main から name のブランチを切り、files を変えて commit する（既定ではメッセージに Issue ID は書かない）。"""
         self.w.git("checkout", "-q", "-b", name, "main")
         for path, text in files.items():
             self.w.write(path, text)
-        sha = self.w.commit("変更")
+        sha = self.w.commit(message)
         self.w.git("checkout", "-q", "main")
         return sha
 
@@ -77,63 +84,131 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         return out
 
-    def named(self, out, ident, path):
-        return [line for line in problems(out) if ident in line and path in line]
+    def assert_named(self, lines, ident, path):
+        # 別の ID（DEMO-20）や別のパス（old/lib/util.txt、lib/util.txt.bak）では通さない。
+        def contains(line, value):
+            return re.search(r"(?<![a-zA-Z0-9_./-])" + re.escape(value) + r"(?![a-zA-Z0-9_./-])", line)
 
-    def test_a_branch_changing_another_modules_directory_is_named(self):
-        self.branch("demo-2-list", {"app/main.txt": "v2\n", "lib/util.txt": "v2\n"})
+        self.assertTrue(any(contains(line, ident) and contains(line, path) for line in lines),
+                        (ident, path, lines))
+
+    def assert_clean(self):
         out = self.status()
-        self.assertTrue(self.named(out, "DEMO-2", "lib/util.txt"), out)          # 共通（lib）は、予約の Issue の外
-        self.assertFalse(self.named(out, "DEMO-2", "app/main.txt"), out)        # 自分のモジュールの中は、名指ししない
+        self.assertIn("食い違い  なし", out)
+        self.assertEqual(problems(out), [])
 
-    def test_a_new_file_in_another_modules_directory_is_named(self):
-        self.branch("demo-2-list", {"app/main.txt": "v2\n", "lib/added.txt": "new\n"})
-        self.assertTrue(self.named(self.status(), "DEMO-2", "lib/added.txt"))
+    def start(self):
+        rc, out = self.w.run("status", hook=START)
+        self.assertEqual(rc, 0, out)
+        return json.loads(out)["hookSpecificOutput"]["additionalContext"]
+
+    def assert_blocked(self, ident, path):
+        rc, out = self.w.run("check", hook=STOP)
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(out, "越境しても停止の門が通した")
+        decision = json.loads(out)
+        self.assertEqual(decision["decision"], "block", out)
+        self.assert_named(decision["reason"].splitlines(), ident, path)
+
+    def test_every_foreign_path_since_the_fork_is_named(self):
+        self.branch("dev/DEMO-2-list", {"app/main.txt": "v2\n", "lib/util.txt": "v2\n"})
+        self.w.git("checkout", "-q", "dev/DEMO-2-list")
+        self.w.write("lib/new/added.txt", "new\n")
+        self.w.git("rm", "-q", "lib/mail/send.txt")
+        self.w.commit("追加と削除")
+        self.w.git("checkout", "-q", "main")
+        self.w.write("lib/main-only.txt", "main だけの変更\n")
+        self.w.commit()
+        out = self.status()
+        for path in ("lib/util.txt", "lib/new/added.txt", "lib/mail/send.txt"):
+            with self.subTest(path=path):
+                self.assert_named(problems(out), "DEMO-2", path)
+        for path in ("app/main.txt", "lib/main-only.txt"):
+            self.assertNotIn(path, out)
 
     def test_the_longest_matching_directory_owns_the_path(self):
-        # lib/mail は lib の中にあるが、持ち主は通知。共通の Issue が変えれば、ほかのモジュール
-        self.branch("demo-4-shared", {"lib/util.txt": "v2\n", "lib/mail/send.txt": "v2\n"})
+        # lib/mailbox は lib の中。lib/mail の中ではない。
+        self.branch("demo-4-shared", {"lib/mail/send.txt": "v2\n", "lib/mailbox/a.txt": "new\n"})
+        self.branch("demo-7-mail", {"lib/mail/local.txt": "new\n", "lib/util.txt": "v3\n"})
         out = self.status()
-        self.assertTrue(self.named(out, "DEMO-4", "lib/mail/send.txt"), out)
-        self.assertFalse(self.named(out, "DEMO-4", "lib/util.txt"), out)
-        # 通知の Issue が lib/mail の中だけを変えるのは、自分のモジュール。lib の直下は共通のもの
-        self.branch("demo-7-mail", {"lib/mail/send.txt": "v3\n", "lib/util.txt": "v3\n"})
-        out = self.status()
-        self.assertFalse(self.named(out, "DEMO-7", "lib/mail/send.txt"), out)
-        self.assertTrue(self.named(out, "DEMO-7", "lib/util.txt"), out)
+        self.assertNotIn("lib/mailbox/a.txt", out)
+        self.assertNotIn("lib/mail/local.txt", out)
+        for ident, path, other in (("DEMO-4", "lib/mail/send.txt", "DEMO-7"),
+                                   ("DEMO-7", "lib/util.txt", "DEMO-4")):
+            with self.subTest(ident=ident):
+                lines = [line for line in problems(out) if path in line]
+                self.assert_named(lines, ident, path)
+                self.assertFalse(any(other in line for line in lines), lines)
 
-    def test_unowned_files_the_joint_issue_and_issues_without_a_module_are_not_named(self):
-        self.branch("demo-2-docs", {"README.md": "v2\n", "docs/new.txt": "new\n"})     # どのモジュールにも属さない
-        self.branch("demo-5-joint", {"app/main.txt": "v2\n", "lib/util.txt": "v2\n"})  # つなぎは、どこを変えてもよい
-        self.branch("demo-6-loose", {"lib/util.txt": "v2\n"})                          # Milestone の無い Issue は見ない
-        out = self.status()
-        for ident, path in (("DEMO-2", "README.md"), ("DEMO-2", "docs/new.txt"), ("DEMO-5", "app/main.txt"),
-                            ("DEMO-5", "lib/util.txt"), ("DEMO-6", "lib/util.txt")):
-            self.assertFalse(self.named(out, ident, path), (ident, path, out))
+    def test_allowed_changes_neither_report_nor_stop(self):
+        self.assertIn("食い違い  なし", self.start())
+        self.branch("demo-2-docs", {"app/main.txt": "v2\n", "README.md": "v2\n",
+                                    "docs/new.txt": "new\n", "library/util.txt": "new\n"})
+        self.branch("demo-5-joint", {"app/main.txt": "v2\n", "lib/util.txt": "v2\n"})
+        self.branch("demo-6-loose", {"lib/util.txt": "v2\n"})
+        self.branch("demo-7-mail", {"lib/mail/send.txt": "v2\n"})
+        self.linear("DEMO-2", "DEMO-5", "DEMO-6", "DEMO-7")
+        self.assert_clean()
+        self.assertEqual(self.w.run("check", hook=STOP), (0, ""))
+
+    def test_unlisted_milestone_does_not_own_a_module(self):
+        loose = next(i for i in self.issues if i["identifier"] == "DEMO-6")
+        loose["projectMilestone"] = {"name": "未掲載"}
+        self.linear(milestones=(*MILESTONES, "未掲載"))
+        before = problems(self.start())  # 表に無いこと自体は、既存の食い違い
+        self.branch("demo-6-other", {"lib/util.txt": "v2\n"})
+        self.linear("DEMO-6", milestones=(*MILESTONES, "未掲載"))
+        self.assertEqual(problems(self.status()), before)
+        self.assertEqual(self.w.run("check", hook=STOP), (0, ""))
+
+    def test_commit_message_alone_does_not_identify_a_branch(self):
+        self.branch("topic", {"lib/util.txt": "v2\n"}, message="DEMO-2 の変更")
+        self.linear("DEMO-2")
+        self.assert_clean()
 
     def test_a_remote_tracking_branch_is_named(self):
         sha = self.branch("demo-2-pushed", {"lib/util.txt": "v2\n"})
         self.w.git("update-ref", "refs/remotes/origin/demo-2-pushed", sha)
         self.w.git("branch", "-q", "-D", "demo-2-pushed")
-        self.assertTrue(self.named(self.status(), "DEMO-2", "lib/util.txt"))
+        self.linear("DEMO-2")
+        self.assert_named(problems(self.status()), "DEMO-2", "lib/util.txt")
 
     def test_a_branch_already_in_main_is_not_named(self):
         self.branch("demo-2-list", {"lib/util.txt": "v2\n"})
-        self.assertTrue(self.named(self.status(), "DEMO-2", "lib/util.txt"))
-        self.w.git("merge", "-q", "--no-ff", "-m", "Merge branch 'demo-2-list'", "demo-2-list")
-        self.assertFalse(self.named(self.status(), "DEMO-2", "lib/util.txt"))
+        with self.subTest(when="統合前"):
+            self.assert_named(problems(self.status()), "DEMO-2", "lib/util.txt")
+        self.w.git("merge", "-q", "--no-ff", "-m", "統合", "demo-2-list")
+        self.w.write("lib/util.txt", "v3\n")
+        self.w.commit()
+        self.assert_clean()
 
-    def test_the_stop_gate_stops_the_session_that_made_the_branch(self):
-        rc, out = self.w.run("status", hook=START)
-        self.assertEqual(rc, 0, out)
-        self.assertNotIn("lib/util.txt", out)
-        self.branch("demo-2-list", {"app/main.txt": "v2\n", "lib/util.txt": "v2\n"})
-        rc, out = self.w.run("check", hook=STOP)
-        self.assertEqual(rc, 0, out)
-        decision = json.loads(out)
-        self.assertEqual(decision.get("decision"), "block", out)
-        self.assertTrue([line for line in decision["reason"].splitlines() if "DEMO-2" in line and "lib/util.txt" in line],
-                        decision["reason"])
+    def test_only_a_new_violation_stops_the_session(self):
+        # Todo のままブランチを作ったことだけで止まる余地をなくす。
+        self.branch("demo-2-list", {"app/main.txt": "v2\n"})
+        self.linear("DEMO-2")
+        self.assertIn("食い違い  なし", self.start())
+        self.w.git("checkout", "-q", "demo-2-list")
+        self.w.write("lib/util.txt", "v2\n")
+        self.w.commit()
+        with self.subTest(when="越境中"):
+            self.assert_blocked("DEMO-2", "lib/util.txt")
+        self.w.write("lib/util.txt", "v1\n")
+        self.w.commit("越境を戻す")
+        self.assert_clean()
+        self.assertEqual(self.w.run("check", hook=STOP), (0, ""))
+
+    def test_existing_violation_is_visible_but_only_new_remote_change_stops(self):
+        self.branch("demo-2-list", {"lib/util.txt": "v2\n"})
+        self.linear("DEMO-2")
+        context = self.start()
+        with self.subTest(when="開始時"):
+            self.assert_named(problems(context), "DEMO-2", "lib/util.txt")
+        self.assertEqual(self.w.run("check", hook=STOP), (0, ""))
+        sha = self.branch("incoming", {"lib/mail/send.txt": "v2\n"})
+        self.w.git("update-ref", "refs/remotes/origin/demo-2-list", sha)
+        self.w.git("branch", "-q", "-D", "incoming")
+        with self.subTest(when="リモート更新後"):
+            self.assert_blocked("DEMO-2", "lib/mail/send.txt")
 
 
 if __name__ == "__main__":
