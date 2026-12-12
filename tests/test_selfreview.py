@@ -110,6 +110,25 @@ class SelfReviewTest(unittest.TestCase):
         self.assertIn("DEMO-9", json.loads(out or "{}").get("reason", ""), out)
         self.assertIn("DEMO-2", out)
 
+    def test_a_human_issue_does_not_mask_a_new_warning_at_stop_or_build_check(self):
+        w = self.w
+        w.accept("DEMO-2", True)
+        w.run("setup")
+        sha = w.commit("受入だけで緑")
+        w.linear(self.issues("completed", sha))
+        w.run("status", hook=START)
+        w.write("app/note.txt", "説明を追加")
+        w.commit("DEMO-2 の説明を追加")
+        w.linear(self.issues("completed", sha, target="completed"))
+        warning = "DEMO-2 受入が実装の前"
+        self.assertIn(warning, w.run("status")[1])
+        with self.subTest("Stop"):
+            self.assertIn(warning, json.loads(w.run("check", hook=STOP)[1] or "{}").get("reason", ""))
+        with self.subTest("建て終わり"):
+            rc, out = w.run("check", "--wellformed")
+            self.assertEqual(rc, 1, out)
+            self.assertIn(warning, out)
+
     def test_an_old_session_record_does_not_excuse_the_builder(self):
         w = self.w
         w.linear(self.issues("completed", self.first)[:1])
