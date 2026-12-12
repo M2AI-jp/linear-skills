@@ -13,6 +13,24 @@ import tests.test_harness as base
 
 SKILL = os.path.dirname(base.HARNESS)
 REQUIRED = "必須チェック"
+OLD_FLOW = """name: accept
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: .agents/skills/linear-workflow/harness gate "${{ github.event.pull_request.base.sha || github.event.before }}"
+"""
 
 
 def required_check_message(test, text):
@@ -47,8 +65,24 @@ class AdoptTest(unittest.TestCase):
         required_check_message(self, out)
 
     def test_generated_gate_still_runs_when_the_installed_harness_claims_success(self):
-        w = self.w
         self.inside("setup")
+        self.assert_gate_rejects_replacement()
+
+    def test_setup_upgrades_the_old_generated_gate(self):
+        self.w.write(".github/workflows/accept.yml", OLD_FLOW)
+        rc, out = self.inside("setup")
+        self.assertEqual(rc, 0, out)
+        self.assert_gate_rejects_replacement()
+
+    def test_setup_preserves_a_customized_gate(self):
+        custom = OLD_FLOW.replace("timeout-minutes: 20", "timeout-minutes: 45")
+        self.w.write(".github/workflows/accept.yml", custom)
+        self.inside("setup")
+        with open(self.flow, encoding="utf-8") as f:
+            self.assertEqual(f.read(), custom)
+
+    def assert_gate_rejects_replacement(self):
+        w = self.w
         rel = os.path.relpath(self.harness, w.repo)
         with open(os.path.join(w.repo, "AGENTS.md"), encoding="utf-8") as f:
             entry = f.read().replace(base.HARNESS, rel)

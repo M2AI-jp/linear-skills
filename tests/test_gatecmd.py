@@ -88,6 +88,24 @@ class GateCommandTest(unittest.TestCase):
                 self.assertEqual(rc, 1, out)
                 self.assertIn(ident, out)
 
+    def test_a_changed_command_cannot_discard_the_only_red_check(self):
+        self.w.git("rm", "-q", "accept/DEMO-1_check")
+        before = self.w.commit("未実装の DEMO-2 だけを残す")
+        self.command("true", "受入の結果を出さない")
+        rc, out = self.w.run("gate", before)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DEMO-2", out)
+
+    def test_changing_the_launcher_alone_cannot_fake_a_green_result(self):
+        w = self.w
+        w.write("run-accept.sh", f"#!/bin/sh\nexec {base.HARNESS} accept\n", True)
+        before = self.command("./run-accept.sh", "起動役を使う")
+        w.write("run-accept.sh", f"#!/bin/sh\n{base.HARNESS} accept | sed s/赤/緑/\n", True)
+        w.commit("入口のコマンドは同じまま、未実装の DEMO-2 を緑に見せる")
+        rc, out = w.run("gate", before)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DEMO-2", out)
+
     def test_a_launcher_does_not_hide_a_changed_test_outside_accept(self):
         w = self.w
         w.write("accept/DEMO-1_check", "#!/bin/sh\nexec sh tests/list.sh\n", True)
