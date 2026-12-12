@@ -341,7 +341,7 @@ def acceptance_command(repo, sha):
     return entry and (quoted(entry.get("受入")) or re.split(r"[（(]", entry.get("受入", ""), maxsplit=1)[0].strip())
 
 
-def accept_run(repo, sha, command=None, tree=None):
+def accept_run(repo, sha, command=None, tree=None, restore_from=None, paths=()):
     """切り離した実行者。門では、基準のコマンドを一時の場所で走らせる。"""
     cmd = acceptance_command(repo, sha) if command is None else command
     if not cmd:
@@ -355,6 +355,9 @@ def accept_run(repo, sha, command=None, tree=None):
         rc, _ = git("checkout", "-q", "--force", "--detach", sha, cwd=tree)
     if rc == 0:
         rc, _ = git("clean", "-ffdx", cwd=tree)
+    if rc == 0 and paths:
+        # 一時クローンだけで置き換える。候補が追加した補助も残さない。
+        rc, _ = git("restore", "--source", restore_from, "--staged", "--worktree", "--", *paths, cwd=tree)
     if rc != 0:
         return {"error": "受入を走らせる場所を用意できなかった"}
     rc, out, err = sh(cmd, tree, 3600, env=acceptance_env(), cascade=True)
@@ -1163,23 +1166,41 @@ def cmd_gate(repo, base):
         print("入口の受入コマンドが、基準の版と違う")
         print("  基準: " + (command or "（無し）"))
         print("  この版: " + (current or "（無し）"))
+
+    # 実装と一緒に期待値を変えても、変更前の受入で同じ結果を出せるか。
+    # このリポジトリの skills/ は検査される製品。導入先の実行役だけを受入側に含める。
+    checks = ("accept", "tests", ".agents/skills/linear-workflow/harness", ".claude/skills/linear-workflow/harness")
+    changed = [p for p in checks if repo.git("diff", "--quiet", start, repo.head, "--", p)[0]]
+    if command != current or changed:
         if not repo.store:
             print("基準の版の受入コマンドで、この版を走らせられなかった: 受入を走らせる場所が無い")
             return 1
-        # この結果は、この版自身の現在地には使わない。並行する通常の受入とも場所を分ける。
+        # 判定用の組み合わせは、この版の status の結果には使わない。
         with tempfile.TemporaryDirectory(dir=repo.store) as tree:
-            after = accept_run(repo, repo.head, command=command, tree=tree)
-        if after.get("error"):
-            print("基準の版の受入コマンドで、この版を走らせられなかった: " + after["error"])
+            replay = accept_run(repo, repo.head, command=command, tree=tree, restore_from=start, paths=changed)
+        if replay.get("error"):
+            print("基準の版の受入コマンドで、この版を走らせられなかった: " + replay["error"])
             return 1
     else:
-        after = accept_at(repo, repo.head, fresh=True)
-    now = after.get("results") or {}
-    broken = [k for k, r in before.items() if r["ok"] and not (now.get(k) or {}).get("ok")]
-    for k in sorted(broken):
-        print(f"{k} {before[k]['text']} … 緑だった受入が" + ("赤になった" if k in now else "消えた"))
+        replay = None
+    after = accept_at(repo, repo.head, fresh=True)
+    candidate = after.get("results") or {}
+    checked = replay["results"] if replay is not None else candidate
+    broken = False
+    for k, old in sorted(before.items()):
+        actual = candidate.get(k, {}).get("ok")
+        original = checked.get(k, {}).get("ok")
+        if old["ok"] and not (actual and original):
+            missing = k not in candidate or k not in checked
+            print(f"{k} {old['text']} … 緑だった受入が" + ("消えた" if missing else "赤になった"))
+            broken = True
+        if actual and not original:
+            broken = True
+            print(f"{k} この版では緑だが、基準の版の受入では緑にならない")
     if after.get("error"):
         print("受入を走らせられなかった: " + after["error"])
+        return 1
+    now = checked if command != current else candidate
     red = sorted(k for k, r in now.items() if not r["ok"])
     print(f"この版の受入  緑 {len(now) - len(red)} ／ 赤 {len(red)}" + ("（" + "、".join(red) + "）" if red else ""))
     for k in red:
@@ -1243,7 +1264,14 @@ def cmd_setup(repo):
                         "jobs:\n  gate:\n    runs-on: ubuntu-latest\n    timeout-minutes: 20\n    steps:\n"
                         "      - uses: actions/checkout@v7\n        with:\n          fetch-depth: 0\n"
                         "          persist-credentials: false\n"
-                        "      - run: " + rel + ' gate "${{ github.event.pull_request.base.sha || github.event.before }}"\n')
+                        "      - run: |\n"
+                        '          base="${{ github.event.pull_request.base.sha || github.event.before }}"\n'
+                        '          harness="' + rel + '"\n'
+                        '          if git cat-file -e "$base:$harness" 2>/dev/null; then\n'
+                        '            git show "$base:$harness" > "$RUNNER_TEMP/harness"\n'
+                        '            harness="$RUNNER_TEMP/harness"\n'
+                        '          fi\n'
+                        '          python3 -I "$harness" gate "$base"\n')
             print("CI: .github/workflows/accept.yml")
         print("GitHub で、この検査（gate）を main の必須チェックにする（人の操作）。"
               "しなければ、緑だった受入を赤にする変更も、赤いままマージできる")
