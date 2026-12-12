@@ -111,6 +111,35 @@ class NamedTest(unittest.TestCase):
         self.assertIn("Project は完了になっているが、受入が落ちている", out)
         self.assertIn("DEMO-2 題 DEMO-2 … Done なのに受入が落ちている", out)
 
+    def test_missing_result_does_not_recommend_completion(self):
+        self.issues[1] = issue("DEMO-2", "completed", self.w.auto("DEMO-2", self.sha))
+        self.project(self.issues)
+        self.entry("受入", "`echo 緑 DEMO-1 一覧`")
+        out = self.status()
+        self.assertIn("DEMO-2 Done だが、main の受入に出てこない", out)
+        self.assertNotIn("Project を完了にする", out)
+
+    def test_a_broken_runner_cannot_confirm_done(self):
+        self.project(self.issues)
+        self.w.run("status", hook={"hook_event_name": "SessionStart", "session_id": "work"})
+        self.entry("受入", "`false`")
+        self.issues[1] = issue("DEMO-2", "completed", self.w.auto("DEMO-2", self.sha))
+        self.project(self.issues, status="completed")
+        self.assertNotIn("食い違い  なし", self.status())
+        _, out = self.w.run("check", hook={"hook_event_name": "Stop", "session_id": "work"})
+        self.assertIn("DEMO-2", json.loads(out)["reason"])
+
+    def test_resume_after_fetch_sees_regression_without_moving_local_main(self):
+        self.w.git("checkout", "-q", "-b", "work")
+        self.w.accept("DEMO-1", False)
+        newer = self.w.commit("一覧が壊れた")
+        self.w.git("update-ref", "refs/remotes/origin/main", newer)
+        self.project(self.issues)
+        out = self.status()
+        self.assertIn("origin/main@" + newer[:7], out)
+        self.assertIn("DEMO-1 題 DEMO-1 … Done なのに受入が落ちている", out)
+        self.assertEqual(self.w.git("rev-parse", "main"), self.sha)
+
     def test_a_project_with_everything_done_and_green_is_to_be_completed(self):
         self.w.accept("DEMO-2", True)
         sha = self.w.commit("DEMO-2 を実装する")
@@ -193,6 +222,21 @@ class GateBaseChoiceTest(unittest.TestCase):
         w.commit("DEMO-1 を実装し、受入を置く")
         w.accept("DEMO-1", False)
         self.head = w.commit("緑だった受入を、main の上で赤にした")
+
+    def test_unknown_base_is_not_an_empty_baseline(self):
+        rc, out = self.w.run("gate", "f" * 40)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("基準の版", out)
+
+    def test_rollback_compares_with_the_specified_green_version(self):
+        self.w.write("note", "変更")
+        rollback = self.w.commit("まだ赤")
+        self.w.accept("DEMO-1", True)
+        fixed = self.w.commit("受入が再び緑になった")
+        self.w.git("checkout", "-q", "--detach", rollback)
+        rc, out = self.w.run("gate", fixed)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DEMO-1", out)
 
     def test_a_base_of_all_zeros_means_the_commit_before(self):
         rc, out = self.w.run("gate", "0" * 40)                   # 最初の push。GitHub は、前の版を全部ゼロで渡す

@@ -221,8 +221,13 @@ class Repo:
     def _main(self):
         name = git("symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD", cwd=self.root)[1]
         name = name.replace("origin/", "", 1)
-        for ref in ([name, "origin/" + name] if name else []) + ["main", "origin/main", "master", "origin/master"]:
-            if self.rev(ref):
+        for ref in filter(None, (name, "main", "master")):
+            remote = "origin/" + ref
+            local, fetched = self.rev(ref), self.rev(remote)
+            # fetch 後、手元が追いついていなければ、新しい版から導出する。手元の未 push は残す。
+            if fetched and (not local or (local != fetched and self.git("merge-base", "--is-ancestor", local, fetched)[0] == 0)):
+                return remote
+            if local:
                 return ref
         return ""
 
@@ -603,7 +608,8 @@ def scope_problems(repo, table, known):
                            "変更を戻すか、別のIssueに分ける")
 
 
-def derive(repo, entry, fresh=False, wait=None):
+def derive(repo, entry, fresh=False, wait=None, status=False):
+    deadline = time.monotonic() + wait if wait is not None else None
     d = {"problems": [], "front": [], "waiting": [], "backlog": 0, "linear": None, "issues": None}
     acc = accept_at(repo, repo.sha, fresh, wait) if repo.sha else {"error": "commit がまだ無い"}
     d["accept_error"], results = acc.get("error"), acc.get("results")
@@ -668,6 +674,8 @@ def derive(repo, entry, fresh=False, wait=None):
                     P("changed:" + ident, f"{ident} 受入と同じ置き場の補助が、Issueに書いた版（{sha[:7]}）から変わった: "
                       f"{'、'.join(beside(path, sha)[:3])}。見直しで直した・基準を人が変えたのなら、"
                       "所在を新しい commit に書き直して理由をコメントに残す。そうでなければ戻す")
+            if results is None and t == "completed" and live:
+                P("unverified:" + ident, f"{ident} {i['state']} だが、受入の結果が未確認。受入が終わってから status で確かめる")
             if results is not None:
                 if result_fault == "noline":
                     P("noline:" + ident, f"{ident} {i['state']} だが、main の受入に出てこない"
@@ -747,10 +755,13 @@ def derive(repo, entry, fresh=False, wait=None):
     # Project の状態
     opened = [i for i in issues if i["type"] in OPEN]
     green = results is not None and all(r["ok"] for r in results.values())
+    ready = project["status"] not in ("completed", "canceled") and bool(issues) and not opened and green
+    if status or (ready and not d["problems"]):
+        green_before(repo, d, deadline)
     if project["status"] == "completed":
         if opened or (results is not None and not green):
             P("project", "Project は完了になっているが、" + ("開いているIssueがある" if opened else "受入が落ちている"))
-    elif project["status"] != "canceled" and issues and not opened and green:
+    elif ready and not d["problems"] and not d.get("before_pending"):
         P("project", "開いているIssueが無く、受入が全部緑。Project を完了にする")
     return d
 
@@ -801,7 +812,7 @@ def render(repo, entry, d):
             out.append("食い違い")
             out += ["  " + text for _, text in d["problems"]]
             out.append("  直し方は " + guide(repo) + " の「引き直す」")
-        elif not d.get("before_pending"):
+        elif results is not None and not d.get("before_pending"):
             out.append("食い違い  なし")
     if entry.get("確認が要る"):
         out.append("確認が要る  " + entry["確認が要る"])
@@ -970,9 +981,7 @@ def green_before(repo, d, deadline):
 
 def cmd_status(repo, entry, hook, fresh):
     wait = TIMEOUT if hook.get("hook_event_name") else None
-    deadline = time.monotonic() + wait if wait is not None else None
-    d = derive(repo, entry, fresh, wait)
-    green_before(repo, d, deadline)
+    d = derive(repo, entry, fresh, wait, status=True)
     text = render(repo, entry, d)
     path = session_file(repo, hook)
     if path and not d["linear"]:
@@ -1133,7 +1142,11 @@ def cmd_gate(repo, base):
         return 0
     if base and re.fullmatch(r"0+", base):
         base = ""
-    start = repo.git("merge-base", base or repo.sha or "HEAD", "HEAD")[1] if (base or repo.sha) else ""
+    # 過去の版に戻す push では、分岐点を使うと push 前に緑だった受入を見落とす。
+    start = repo.rev(base) if base else repo.sha
+    if base and not start:
+        print("基準の版が見つからない: " + base)
+        return 1
     if start == repo.head:
         start = repo.rev("HEAD~1")
     baseline = accept_at(repo, start) if start else {"absent": True, "error": "基準の版が無い"}
