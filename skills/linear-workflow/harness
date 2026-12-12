@@ -212,7 +212,7 @@ class Repo:
             for name in (os.listdir(folder) if os.path.isdir(folder) else []):
                 state = load(os.path.join(folder, name))
                 if isinstance(state, dict):
-                    found.append(state.get("started") or os.path.getmtime(os.path.join(folder, name)))
+                    found.append(state)
         return found
 
     def rev(self, ref):
@@ -699,6 +699,8 @@ def derive(repo, entry, fresh=False, wait=None, status=False):
                 known.get(b, {}).get("kind") == "見直し" for b in i["waited"]):
             P("noreview:" + ident, f"{ident} 受入が、別の文脈に攻めさせるIssueを待っていない"
               "（受入（見直し）のIssueを立て、Blocked by を張る）")
+        if t == "completed" and live and i["waits"]:
+            P("premature:" + ident, f"{ident} Done だが、{'、'.join(i['waits'])} が終わっていない。依存関係と完了を確かめる")
         if t == "started" and i["waits"]:
             P("early:" + ident, f"{ident} が、{'、'.join(i['waits'])} の終わる前に着手されている")
         if t in OPEN:
@@ -936,15 +938,19 @@ def built_reviews(repo, d):
         if r["kind"] != "見直し" or r["type"] != "completed":
             continue
         waiting = [x for x in d["issues"] if x["kind"] == "自動" and r["id"] in x["waited"]]
-        times = [int(t) for x in waiting for _, sha in x.get("anchors", [])
-                 for t in [repo.git("show", "-s", "--format=%ct", sha)[1]] if t.isdigit()]
-        if not waiting or not times or any(x["type"] != "unstarted" for x in waiting):
+        paths = {path for x in waiting for path, _ in x.get("anchors", [])}
+        if not paths or any(x["type"] != "unstarted" for x in waiting):
             continue                                        # もう着手している。建て終わりの話ではない
         try:
             closed = calendar.timegm(time.strptime((r.get("done_at") or "")[:19], "%Y-%m-%dT%H:%M:%S"))
         except ValueError:
             closed = time.time()
-        if not any(max(times) < started <= closed for started in sessions):   # 受入が置かれてから閉じるまでに始まったセッションが無い
+        # 見直しで受入を直すと、所在の commit は見直しの開始より新しくなる。
+        # 停止の門と同様に、開始時の HEAD にすでに受入があったかを見る。
+        if not any(s.get("head") and not s.get("building") and r["id"] not in s.get("reviews_done", [])
+                   and s.get("started") and int(s["started"]) <= closed
+                   and all(repo.git("cat-file", "-e", f"{s['head']}:{p}")[0] == 0 for p in paths)
+                   for s in sessions):
             out.append(f"{r['id']} 受入の見直しが、建てたセッションのうちに閉じている。開き直して、次のセッションに任せる")
     return out
 
