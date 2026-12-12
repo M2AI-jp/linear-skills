@@ -85,6 +85,31 @@ class SelfReviewTest(unittest.TestCase):
         rc, out = w.run("check", "--wellformed")
         self.assertEqual(rc, 0, out)
 
+    def test_review_that_fixes_the_acceptance_is_not_a_self_review_at_build_check(self):
+        w = self.w
+        sha = self.build()
+        w.linear(self.issues("unstarted", sha))
+        w.run("status", hook=START)
+        time.sleep(1.1)  # 見直しで記録し直す版はセッション開始より後になる
+        w.write("accept/DEMO-2_check", "#!/bin/sh\n# 見直しで期待値を補った\nexit 1\n", True)
+        fixed = w.commit("別の文脈で受入を直す")
+        w.linear(self.issues("completed", fixed, closed_at=iso(5)))
+        self.assertEqual(w.run("check", hook=STOP), (0, ""))
+        rc, out = w.run("check", "--wellformed")
+        self.assertEqual(rc, 0, out)
+
+    def test_done_cannot_skip_an_open_review_even_when_green(self):
+        w = self.w
+        sha = self.build()
+        w.linear(self.issues("unstarted", sha))
+        w.run("status", hook=START)
+        w.accept("DEMO-2", True)
+        done = w.commit("DEMO-2 の受入を緑にする")
+        w.linear(self.issues("unstarted", done, target="completed"))
+        _, out = w.run("check", hook=STOP)
+        self.assertIn("DEMO-9", json.loads(out or "{}").get("reason", ""), out)
+        self.assertIn("DEMO-2", out)
+
     def test_an_old_session_record_does_not_excuse_the_builder(self):
         w = self.w
         w.linear(self.issues("completed", self.first)[:1])
