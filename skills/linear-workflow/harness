@@ -1012,8 +1012,8 @@ def cmd_status(repo, entry, hook, fresh):
 
 def cmd_check(repo, entry, hook):
     """このセッションで生じた食い違いが残っていれば止める。同じ理由で止めるのは2回まで。"""
-    d = derive(repo, entry, wait=TIMEOUT if hook.get("hook_event_name") else None)
     as_hook = bool(hook.get("hook_event_name"))
+    d = derive(repo, entry, wait=TIMEOUT if as_hook else None, status=as_hook)
     if d["linear"]:
         if as_hook:
             print(json.dumps({"systemMessage": linear_hint("harness: Linearに届かないので、状態を確かめずに通した（" + d["linear"] + "）")},
@@ -1082,6 +1082,8 @@ def wellformed_faults(repo, entry, d):
     faults = [f"入口に「{k}」が無い" for k in ("正本", "Linearの叩き方", "受入", "モジュール", "確認が要る") if not entry.get(k)]
     if d.get("accept_pending"):
         faults.append("受入を走らせ続けている。結果が出てから建て終わりを判定する")
+    if d.get("before_pending"):
+        faults.append("実装前の受入が未確認。結果が出てから建て終わりを判定する")
     if d["accept_error"]:
         faults.append("受入を走らせられない: " + d["accept_error"])
     if d["linear"]:
@@ -1135,7 +1137,7 @@ def wellformed_faults(repo, entry, d):
 
 
 def cmd_wellformed(repo, entry):
-    d = derive(repo, entry, fresh=True)
+    d = derive(repo, entry, fresh=True, status=True)
     faults = wellformed_faults(repo, entry, d)
     if faults:
         print("まだ整っていない")
