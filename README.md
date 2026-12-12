@@ -11,13 +11,17 @@
 
 ## 導入
 
-前提は Python 3.8 以上と git。
+前提は Python 3.8 以上と git 2.23 以上。
 
 1. `skills/linear-workflow/` を、導入先リポジトリの `.claude/skills/linear-workflow/`（Claude Code）か `.agents/skills/linear-workflow/`（Codex）へフォルダごと置いて commit する
 2. そのリポジトリで「Linearで進められるようにして」と頼む。エージェントが Project・Milestone・Issue・受入を作り、`AGENTS.md` に入口を書き、`harness setup` でフックとCIを登録する
 3. `harness check --wellformed` が「整っている」と出れば、建て終わり
 
 GitHub に置くなら、`harness setup` が作った CI の検査（`gate`）を、人が main の必須チェックにする。必須チェックにしなければ、緑だった受入を赤にする変更も、赤いままマージできる。
+
+更新時も `harness setup` を実行する。以前の雛形そのままの CI は更新され、導入先では基準の版にある `harness` が門を動かす。独自の CI は上書きしない。
+
+受入の変更時は、一時クローンで変更後の実装に変更前の受入も走らせる。対象は `accept/`、`test/`、`tests/`、導入した実行役、入口から直接呼ぶリポジトリ内のスクリプト。緑だったものを守り、初めて緑になる既存の受入も変更前の検査で確かめる。任意の外部依存までは追跡しない。先に検査だけを弱める変更や CI 自体の変更には、実装担当から独立したレビューが要る。
 
 `harness` がLinearを読む手段は2つ。入口の「Linearの叩き方」に書いたコマンド（GraphQLのJSONを標準入力で受けて、応答のJSONを返すもの）か、環境変数 `LINEAR_API_KEY`。
 

@@ -47,6 +47,7 @@ import calendar
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -357,7 +358,7 @@ def accept_run(repo, sha, command=None, tree=None, restore_from=None, paths=()):
         rc, _ = git("clean", "-ffdx", cwd=tree)
     if rc == 0 and paths:
         # 一時クローンだけで置き換える。候補が追加した補助も残さない。
-        rc, _ = git("restore", "--source", restore_from, "--staged", "--worktree", "--", *paths, cwd=tree)
+        rc, _ = git("--literal-pathspecs", "restore", "--source", restore_from, "--staged", "--worktree", "--", *paths, cwd=tree)
     if rc != 0:
         return {"error": "受入を走らせる場所を用意できなかった"}
     rc, out, err = sh(cmd, tree, 3600, env=acceptance_env(), cascade=True)
@@ -1145,6 +1146,25 @@ def cmd_wellformed(repo, entry):
     return 0
 
 
+def changed_checks(repo, start, command):
+    """基準の版に戻して確かめる検査と、その起動役。"""
+    checks = {"accept", "test", "tests", ".agents/skills/linear-workflow/harness", ".claude/skills/linear-workflow/harness"}
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = []
+    if words and words[0] in ("python3", "python", "sh", "bash", "node"):
+        words = words[1:]
+    if words:
+        path = os.path.normpath(words[0])
+        # このリポジトリの配布物自体は、変更後の製品を検査する。
+        if (path not in ("..", "skills/linear-workflow/harness") and not path.startswith(("/", "../", "-", ":"))
+                and repo.git("cat-file", "-t", f"{start}:{path}")[1] == "blob"
+                and repo.git("cat-file", "-t", f"{repo.head}:{path}")[1] == "blob"):
+            checks.add(path)
+    return [p for p in sorted(checks) if repo.git("--literal-pathspecs", "diff", "--quiet", start, repo.head, "--", p)[0]]
+
+
 def cmd_gate(repo, base):
     """緑だった受入が、赤になるか消えるなら通さない。"""
     if not repo.head:
@@ -1173,10 +1193,8 @@ def cmd_gate(repo, base):
         print("  基準: " + (command or "（無し）"))
         print("  この版: " + (current or "（無し）"))
 
-    # 実装と一緒に期待値を変えても、変更前の受入で同じ結果を出せるか。
-    # このリポジトリの skills/ は検査される製品。導入先の実行役だけを受入側に含める。
-    checks = ("accept", "tests", ".agents/skills/linear-workflow/harness", ".claude/skills/linear-workflow/harness")
-    changed = [p for p in checks if repo.git("diff", "--quiet", start, repo.head, "--", p)[0]]
+    changed = changed_checks(repo, start, command)
+    # 候補に対し、基準の受入と候補自身の受入の両方を確かめる。
     if command != current or changed:
         if not repo.store:
             print("基準の版の受入コマンドで、この版を走らせられなかった: 受入を走らせる場所が無い")
@@ -1200,12 +1218,17 @@ def cmd_gate(repo, base):
             missing = k not in candidate or k not in checked
             print(f"{k} {old['text']} … 緑だった受入が" + ("消えた" if missing else "赤になった"))
             broken = True
+        elif k not in candidate and command != current:
+            print(f"{k} 入口の変更で未実装の受入が消えた")
+            broken = True
         if actual and not original:
             broken = True
             print(f"{k} この版では緑だが、基準の版の受入では緑にならない")
     if after.get("error"):
         print("受入を走らせられなかった: " + after["error"])
         return 1
+    if command != current:
+        print("基準の版のコマンドによる結果")
     now = checked if command != current else candidate
     red = sorted(k for k, r in now.items() if not r["ok"])
     print(f"この版の受入  緑 {len(now) - len(red)} ／ 赤 {len(red)}" + ("（" + "、".join(red) + "）" if red else ""))
@@ -1261,24 +1284,33 @@ def cmd_setup(repo):
         print("リポジトリの外の harness なので、CI を作らなかった。リポジトリに置いた harness で setup を走らせる")
     if github and inside:
         path = os.path.join(repo.root, ".github", "workflows", "accept.yml")
-        if not os.path.exists(path):
+        branch = (repo.main or "main").replace("origin/", "", 1)
+        header = ("name: accept\non:\n  pull_request:\n  push:\n    branches: [" + branch + "]\n"
+                  "permissions:\n  contents: read\n"
+                  "jobs:\n  gate:\n    runs-on: ubuntu-latest\n    timeout-minutes: 20\n    steps:\n"
+                  "      - uses: actions/checkout@v7\n        with:\n          fetch-depth: 0\n"
+                  "          persist-credentials: false\n")
+        base = '"${{ github.event.pull_request.base.sha || github.event.before }}"'
+        old = header + "      - run: " + rel + " gate " + base + "\n"
+        flow = header + ("      - run: |\n"
+                         '          base=' + base + '\n'
+                         '          harness="' + rel + '"\n'
+                         '          if git cat-file -e "$base:$harness" 2>/dev/null; then\n'
+                         '            git show "$base:$harness" > "$RUNNER_TEMP/harness"\n'
+                         '            harness="$RUNNER_TEMP/harness"\n'
+                         '          fi\n'
+                         '          python3 -I "$harness" gate "$base"\n')
+        existing = None
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                existing = f.read()
+        if existing is None or existing == old:
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            branch = (repo.main or "main").replace("origin/", "", 1)
             with open(path, "w", encoding="utf-8") as f:
-                f.write("name: accept\non:\n  pull_request:\n  push:\n    branches: [" + branch + "]\n"
-                        "permissions:\n  contents: read\n"
-                        "jobs:\n  gate:\n    runs-on: ubuntu-latest\n    timeout-minutes: 20\n    steps:\n"
-                        "      - uses: actions/checkout@v7\n        with:\n          fetch-depth: 0\n"
-                        "          persist-credentials: false\n"
-                        "      - run: |\n"
-                        '          base="${{ github.event.pull_request.base.sha || github.event.before }}"\n'
-                        '          harness="' + rel + '"\n'
-                        '          if git cat-file -e "$base:$harness" 2>/dev/null; then\n'
-                        '            git show "$base:$harness" > "$RUNNER_TEMP/harness"\n'
-                        '            harness="$RUNNER_TEMP/harness"\n'
-                        '          fi\n'
-                        '          python3 -I "$harness" gate "$base"\n')
+                f.write(flow)
             print("CI: .github/workflows/accept.yml")
+        elif existing != flow:
+            print("既存の .github/workflows/accept.yml を維持した。基準の版の harness で gate を実行するか確認する")
         print("GitHub で、この検査（gate）を main の必須チェックにする（人の操作）。"
               "しなければ、緑だった受入を赤にする変更も、赤いままマージできる")
     return 1 if failed else 0
