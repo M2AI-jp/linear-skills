@@ -882,7 +882,12 @@ def result_problem(issue, results):
 
 def baseline(repo, d):
     """セッションの開始時に覚えておくもの。止めるのは、ここに無かった食い違いだけ。"""
-    return {"keys": sorted(k for k, _ in d["problems"]), "loose": d.get("loose", []), "blocks": {}, "started": time.time(), "head": repo.head, "accept_sha": repo.sha,
+    keys = {k for k, _ in d["problems"]}
+    # 開始時に検査が終わらなかった既存の Done は、過去の緑だけで止めない。
+    # この版の赤や、セッション中に Done にしたものは通常どおり止める。
+    if d.get("before_pending"):
+        keys.update("before:" + i["id"] for i in d["issues"] if i["type"] == "completed" and not i["archived"])
+    return {"keys": sorted(keys), "loose": d.get("loose", []), "blocks": {}, "started": time.time(), "head": repo.head, "accept_sha": repo.sha,
             # 受入の結果がまだ無いときだけ、あとで突き合わせるために、Issueの状態を覚えておく
             "accept_unknown": d["results"] is None,
             "accept_start": [{"id": i["id"], "type": i["type"], "kind": i["kind"], "archived": i["archived"]}
