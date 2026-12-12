@@ -6,6 +6,7 @@ harness setup が作るのは、検査を走らせる workflow だけ。GitHub �
 import os
 import shutil
 import subprocess
+import textwrap
 import unittest
 
 import tests.test_harness as base
@@ -44,6 +45,27 @@ class AdoptTest(unittest.TestCase):
         with open(self.flow, encoding="utf-8") as f:
             self.assertRegex(f.read(), r"harness\W+gate")
         required_check_message(self, out)
+
+    def test_generated_gate_still_runs_when_the_installed_harness_claims_success(self):
+        w = self.w
+        self.inside("setup")
+        rel = os.path.relpath(self.harness, w.repo)
+        with open(os.path.join(w.repo, "AGENTS.md"), encoding="utf-8") as f:
+            entry = f.read().replace(base.HARNESS, rel)
+        w.write("AGENTS.md", entry)
+        w.write("accept/DEMO-1_check", "#!/bin/sh\ngrep -q v1 app/main.txt\n", True)
+        before = w.commit("受入と門を置く")
+        w.git("checkout", "-q", "-b", "work")
+        w.write("app/main.txt", "v2\n")
+        w.write(rel, "#!/bin/sh\necho 緑 DEMO-1\nexit 0\n", True)
+        w.commit("実装と、受入も門も実行するファイルを一緒に変更")
+        with open(self.flow, encoding="utf-8") as f:
+            script = textwrap.dedent(f.read().split("- run: ", 1)[1].lstrip("|\n"))
+        script = script.replace("${{ github.event.pull_request.base.sha || github.event.before }}", before)
+        result = subprocess.run(["bash", "-e", "-c", script], cwd=w.repo, capture_output=True, text=True,
+                                env={**base.ENV, "RUNNER_TEMP": w.dir})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("DEMO-1", result.stdout)
 
     def test_it_is_said_again_while_the_gate_is_there(self):
         self.inside("setup")
