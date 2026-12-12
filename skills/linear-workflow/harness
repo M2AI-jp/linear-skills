@@ -19,6 +19,7 @@
 
 受入のファイル。accept/<Issue ID>_<名前>。実行できること。終了コード0が緑。最初のコメント行が説明になる。
 追跡されているファイルだけの場所（main の版）で走る。結果は、版ごとに覚える。
+status は実装前の版を bwrap で隔離して調べる。隔離できないときや履歴が足りないときは「未検査」と出す。
 フックは HARNESS_TIMEOUT 秒（既定 240）だけ待つ。終わらなければ走らせ続け、終わった結果を次の呼び出しが使う。
 手で走らせたときと gate は、終わるまで待つ。1本ごとの上限も HARNESS_TIMEOUT 秒。
 同じ置き場にある、Issue ID で始まらないファイル（共有の関数、データ）は、そこにある受入の一部として比べる。
@@ -47,6 +48,8 @@ import calendar
 import json
 import os
 import re
+import select
+import shlex
 import shutil
 import subprocess
 import sys
@@ -64,13 +67,13 @@ HOOKS = (".claude/settings.json", ".codex/hooks.json")
 OWN = re.compile(rf"^{ID}(?![0-9])")                # 受入のファイルと、それだけが読むものは、Issue ID で始まる
 
 
-def git(*args, cwd=None):
-    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, errors="replace")
+def git(*args, cwd=None, env=None, timeout=None):
+    p = subprocess.run(["git", *args], cwd=cwd, env=env, timeout=timeout, capture_output=True, text=True, errors="replace")
     return p.returncode, p.stdout.strip()
 
 
 def sh(cmd, cwd, timeout, stdin=None, env=None, cascade=False):
-    p = subprocess.Popen(cmd, shell=True, cwd=cwd, stdin=subprocess.PIPE,
+    p = subprocess.Popen(cmd, shell=isinstance(cmd, str), cwd=cwd, stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                          errors="replace", env=env, start_new_session=True)
     def stop(sig=signal.SIGTERM):
@@ -172,9 +175,9 @@ class Repo:
         self.outside = [os.path.join(b, name) for b in bases
                         if not (os.path.realpath(b) + os.sep).startswith(os.path.realpath(root) + os.sep)]
         self._store = False
-        self.main = self._main()
-        self.sha = self.rev(self.main) if self.main else ""
+        self.main, self.sha = self._main()
         self.head = self.rev("HEAD")
+        self.remotes = sorted(self.git("remote")[1].splitlines(), key=len, reverse=True)
 
     @property
     def store(self):
@@ -219,15 +222,27 @@ class Repo:
         return git("rev-parse", "--verify", "-q", ref + "^{commit}", cwd=self.root)[1]
 
     def _main(self):
-        name = git("symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD", cwd=self.root)[1]
-        name = name.replace("origin/", "", 1)
-        for ref in ([name, "origin/" + name] if name else []) + ["main", "origin/main", "master", "origin/master"]:
-            if self.rev(ref):
-                return ref
-        return ""
+        target = self.git("symbolic-ref", "-q", "refs/remotes/origin/HEAD")[1]
+        name = target.partition("refs/remotes/origin/")[2]
+        for branch in dict.fromkeys((name, "main", "master")):
+            if branch:
+                for prefix, display in (("refs/heads/", ""), ("refs/remotes/origin/", "origin/")):
+                    sha = self.rev(prefix + branch)
+                    if sha:
+                        return display + branch, sha
+        return "", ""
 
-    def git(self, *args):
-        return git(*args, cwd=self.root)
+    def branch_name(self, ref):
+        if ref.startswith("refs/heads/"):
+            return ref[len("refs/heads/"):]
+        short = ref[len("refs/remotes/"):]
+        for remote in self.remotes:
+            if short.startswith(remote + "/"):
+                return short[len(remote) + 1:]
+        return short.partition("/")[2]
+
+    def git(self, *args, timeout=None):
+        return git(*args, cwd=self.root, timeout=timeout)
 
     def loose(self):
         # -z は空白・日本語・改行を含むパスもそのまま返す。改名は削除と追加として両パスを見る。
@@ -336,53 +351,115 @@ def acceptance_command(repo, sha):
     return entry and (quoted(entry.get("受入")) or re.split(r"[（(]", entry.get("受入", ""), maxsplit=1)[0].strip())
 
 
-def accept_run(repo, sha, command=None, tree=None):
+def accept_run(repo, sha, command=None, tree=None, historical=False):
     """切り離した実行者。門では、基準のコマンドを一時の場所で走らせる。"""
     cmd = acceptance_command(repo, sha) if command is None else command
     if not cmd:
         return {"error": "この版（" + sha[:7] + "）の入口に受入コマンドが無い", "absent": True}
     tree = tree or os.path.join(repo.store, "tree")
+    if os.path.islink(tree) or os.path.islink(os.path.join(tree, ".git")):
+        return {"error": "受入の作業場所がシンボリックリンクになっている"}
+    env = acceptance_env()
+    setup = dict(env, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
     rc = 0
-    if not os.path.isdir(os.path.join(tree, ".git")):
+    isolated = historical and os.environ.get("HARNESS_TRUST_HISTORY") != "1"
+    if isolated:
+        # 当時のコマンドには、今は削除済みの処理もある。元の .git・HOME・通信を渡さない。
+        sandbox = shutil.which("bwrap", path=os.defpath)
+        if not sandbox:
+            return {"error": "過去版の受入を隔離できない（bwrap が無い）"}
+        # 共有クローンは元の .git/objects を必要とするので、この版だけを複製する。
+        fmt = ["--object-format=sha256"] if len(sha) == 64 else []
+        rc, _ = git("init", "-q", *fmt, tree, env=setup)
+        if rc == 0:
+            rc, _ = git("fetch", "-q", "--no-tags", "--depth=1", repo.root, sha, cwd=tree, env=setup)
+        env = {"HOME": "/tmp/home", "PATH": "/usr/bin:/bin:/usr/local/bin", "LANG": "C.UTF-8",
+               "HARNESS_TIMEOUT": str(TIMEOUT)}
+        mounts = [arg for folder in ("/usr", "/bin", "/lib", "/lib64", "/etc/alternatives")
+                  if os.path.isdir(folder) for arg in ("--ro-bind", folder, folder)]
+        cmd = [sandbox, "--unshare-all", "--die-with-parent", "--cap-drop", "ALL", *mounts,
+               "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--dir", env["HOME"],
+               "--bind", tree, "/project", "--chdir", "/project", "--", "/bin/sh", "-c", cmd]
+    elif not os.path.isdir(os.path.join(tree, ".git")):
         shutil.rmtree(tree, ignore_errors=True)
-        rc, _ = git("clone", "-q", "--shared", "--no-checkout", repo.root, tree)
+        rc, _ = git("clone", "-q", "--shared", "--no-checkout", repo.root, tree, env=setup)
     if rc == 0:
-        rc, _ = git("checkout", "-q", "--force", "--detach", sha, cwd=tree)
+        rc, top = git("rev-parse", "--show-toplevel", cwd=tree, env=setup)
+        if rc or os.path.realpath(top) != os.path.realpath(tree):
+            return {"error": "受入の作業場所を確認できなかった"}
+        rc, _ = git("checkout", "-q", "--force", "--detach", sha, cwd=tree, env=setup)
     if rc == 0:
-        rc, _ = git("clean", "-ffdx", cwd=tree)
+        rc, _ = git("clean", "-ffdx", cwd=tree, env=setup)
     if rc != 0:
         return {"error": "受入を走らせる場所を用意できなかった"}
-    rc, out, err = sh(cmd, tree, 3600, env=acceptance_env(), cascade=True)
+    rc, out, err = sh(cmd, tree, 3600, env=env, cascade=True)
     if rc is None:
         return {"error": "受入が " + err}
     results = parse_lines(out)
     if not results and rc != 0:
+        if isolated:
+            # 当時のコマンドが出した自由文は、開始時の文脈に持ち込まない。
+            return {"error": "隔離した受入を実行できないか、結果を出さずに終了した"}
         return {"error": "受入コマンドの出力に「緑／赤 Issue ID」の行が無い" + ("（" + last_line(err) + "）" if last_line(err) else ""), "absent": True}
     return {"results": results}
 
 
+def remaining(deadline):
+    return None if deadline is None else max(0, deadline - time.monotonic())
+
+
+def acquire(file, mode, deadline):
+    if deadline is None:
+        fcntl.flock(file, mode)
+        return True
+    while True:
+        try:
+            fcntl.flock(file, mode | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if not remaining(deadline):
+                return False
+            time.sleep(min(.05, remaining(deadline)))
+
+
 def accept_at(repo, sha, fresh=False, wait=None, historical=False):
-    """同じ版の実行を共有する。フックだけは待つ時間を限る。"""
+    """同じ版の実行を直列化する。過去版の結果は main と gate には渡さない。"""
+    end = time.monotonic() + wait if wait is not None else None
+    try:
+        while True:
+            result = run_or_join(repo, sha, fresh, end, historical)
+            if result is not None:
+                return result
+            # 待っていた実行は過去版。通常の受入として改めて判定する。
+            if remaining(end) == 0:
+                return {"pending": True}
+    except OSError as e:
+        return {"error": "受入の置き場か実行者を用意できなかった: " + str(e)}
+
+
+def run_or_join(repo, sha, fresh, end, historical):
+    suffix = ".before.json" if historical else ".json"
+
     def left():
         for home in repo.places():
-            hit = load(os.path.join(home, "accept", sha + ".json"))
-            if isinstance(hit, dict) and ("results" in hit or hit.get("absent")):
-                return hit
-    if historical and wait == 0:
+            for ext in ((".json", suffix) if historical else (suffix,)):
+                hit = load(os.path.join(home, "accept", sha + ext))
+                if isinstance(hit, dict) and (isinstance(hit.get("results"), dict) or hit.get("absent")):
+                    return hit
+    if historical and remaining(end) == 0:
         # フックの時間を使い切ったあとも、結果が残っている版は名指しできる。
         return left() or {"pending": True}
     if not repo.store:
         return left() or {"error": "受入を走らせる場所が無い（.git にも、その外にも書けない）"}
     folder = os.path.join(repo.store, "accept")
-    cache = os.path.join(folder, sha + ".json")
-    if historical:
-        # main が動いたときに止める実行とは印を分ける。結果は版ごとに共有する。
-        folder = os.path.join(folder, sha)
+    cache = os.path.join(folder, sha + suffix)
     os.makedirs(folder, exist_ok=True)
     # 置き場自体をロックする。終わった印のファイルは残さない。
     lock = os.open(folder, os.O_RDONLY)
+    pid = None
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not acquire(lock, fcntl.LOCK_EX, end):
+            return (None if fresh else left()) or {"pending": True}
         def active(path):
             try:
                 mark = open(path, "r+")
@@ -397,7 +474,7 @@ def accept_at(repo, sha, fresh=False, wait=None, historical=False):
             finally:
                 mark.close()
 
-        for name in os.listdir(folder):
+        for name in ([] if historical else os.listdir(folder)):
             if not name.endswith(".run") or name == sha + ".run":
                 continue
             path = os.path.join(folder, name)
@@ -408,25 +485,27 @@ def accept_at(repo, sha, fresh=False, wait=None, historical=False):
                     pass
                 continue
             old = load(path) or {}
+            if old.get("historical"):
+                continue
             try:
                 os.kill(old["pid"], signal.SIGTERM)
                 for _ in range(150):
-                    if not active(path):
+                    if not active(path) or remaining(end) == 0:
                         break
                     time.sleep(.02)
             except (KeyError, ProcessLookupError, PermissionError):
                 pass
-            if active(path):
+            if active(path) and remaining(end) != 0:
                 try:
                     os.kill(old["pid"], signal.SIGKILL)
                 except (KeyError, ProcessLookupError, PermissionError):
                     pass
                 for _ in range(150):
-                    if not active(path):
+                    if not active(path) or remaining(end) == 0:
                         break
                     time.sleep(.02)
             if active(path):
-                return {"pending": True} if wait is not None else {"error": "古い版の受入がまだ終了していない"}
+                return {"pending": True} if end is not None else {"error": "古い版の受入がまだ終了していない"}
             else:
                 try:
                     os.remove(path)
@@ -445,19 +524,28 @@ def accept_at(repo, sha, fresh=False, wait=None, historical=False):
                 os.remove(running)
             except FileNotFoundError:
                 pass
-            if fresh and os.path.exists(cache):
-                os.remove(cache)
-            elif left():
-                return left()
+            if not fresh:
+                hit = left()
+                if hit is not None:
+                    return hit
+            if historical and remaining(end) == 0:
+                return {"pending": True}
             if os.path.exists(cache):
                 os.remove(cache)             # 旧形式の error は、版固有か一時失敗か分からない。走らせ直す。
             mark = open(running, "w+")
             fcntl.flock(mark, fcntl.LOCK_EX)
             observer = open(running)         # 消されたあとも、この実行の結果だけを読める。
-            pid = os.fork()
+            try:
+                pid = os.fork()
+            except OSError:
+                observer.close()
+                mark.close()
+                os.remove(running)
+                raise
             if pid == 0:
                 observer.close()
-                json.dump({"pid": os.getpid()}, mark)
+                info = {"pid": os.getpid(), "historical": historical}
+                json.dump(info, mark)
                 mark.flush()                # 番号を残してから、別の呼び出しに置き場を渡す。
                 os.close(lock)
                 os.setsid()
@@ -469,52 +557,46 @@ def accept_at(repo, sha, fresh=False, wait=None, historical=False):
                     try:
                         if historical:
                             with tempfile.TemporaryDirectory(dir=folder) as tree:
-                                result = accept_run(repo, sha, tree=tree)
+                                result = accept_run(repo, sha, tree=tree, historical=True)
                         else:
                             result = accept_run(repo, sha)
                     except Exception as e:
                         result = {"error": "受入の実行に失敗した: " + str(e)}
                     if "results" in result or result.get("absent"):
-                        temporary = cache + f".{os.getpid()}.tmp"
-                        save(temporary, result)
-                        os.replace(temporary, cache)
+                        save_atomic(cache, result)
                     mark.seek(0)
                     mark.truncate()
-                    json.dump({"pid": os.getpid(), "result": result}, mark)
+                    json.dump(dict(info, result=result), mark)
                     mark.flush()
                 finally:
-                    if os.path.exists(running):
+                    try:
                         os.remove(running)
-                    os._exit(0)
+                    finally:
+                        os._exit(0)
             mark.close()
     finally:
         os.close(lock)
-    end = time.monotonic() + wait if wait is not None else None
-    try:
-        while True:
-            if observer:
-                try:
-                    fcntl.flock(observer, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    pass
-                else:
-                    observer.seek(0)
-                    try:
-                        return json.load(observer).get("result") or {"error": "受入の実行が結果を残さずに終わった"}
-                    except ValueError:
-                        return {"error": "受入の実行が結果を残さずに終わった"}
-            else:
-                return left() or {"error": "受入の実行が結果を残さずに終わった"}
-            if end is not None and time.monotonic() >= end:
-                return {"pending": True}
-            time.sleep(.05)
-    finally:
-        if observer:
-            observer.close()
+    failure = {"error": "受入の実行が結果を残さずに終わった"}
+    if not observer:
+        return left() or failure
+    with observer:
+        if not acquire(observer, fcntl.LOCK_SH, end):
+            return {"pending": True}
+        if pid:
+            os.waitpid(pid, 0)
+        try:
+            info = json.load(observer)
+        except ValueError:
+            return failure
+        if info.get("historical") and not historical:
+            return None
+        return info.get("result") or failure
 
 
 def acceptance_env():
-    return {k: v for k, v in os.environ.items() if k not in ("LINEAR_API_KEY", "HARNESS_ROOT")}
+    # 元の GIT_DIR / GIT_INDEX_FILE などを複製先に持ち込むと、checkout が元の HEAD や index を変える。
+    return {k: v for k, v in os.environ.items() if k not in ("LINEAR_API_KEY", "HARNESS_ROOT")
+            and (not k.startswith("GIT_") or k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_")))}
 
 
 def cmd_accept():
@@ -532,7 +614,7 @@ def cmd_accept():
                 if t:
                     title = t.group(1).strip()
                     break
-        rc, out, err = sh("exec ./" + path, ".", TIMEOUT, env=acceptance_env())
+        rc, out, err = sh("exec " + shlex.quote("./" + path), ".", TIMEOUT, env=acceptance_env())
         print(("緑" if rc == 0 else "赤"), m.group(1), title)
         if rc != 0:
             red = True
@@ -547,52 +629,64 @@ def work(repo, ident):
     """Issue の仕事が git のどこにあるか。(main の外にあるか, どこかにあるか, 説明)"""
     grep = ["-i", "-E", "--grep=" + ident + "([^0-9]|$)", "--max-count=1"]
     word = re.compile(rf"(?<![A-Za-z0-9]){re.escape(ident)}(?![0-9])", re.I)
-    refs = repo.git("for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes")[1].split()
-    named = [r for r in refs if word.search(r)]
+    refs = repo.git("for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes")[1].splitlines()
+    named = [r for r in refs if word.search(repo.branch_name(r))]
     for ref in named:
-        ahead = repo.git("rev-list", "--count", f"{repo.main}..{ref}")[1]
+        ahead = repo.git("rev-list", "--count", f"{repo.sha}..{ref}")[1]
         if ahead not in ("", "0"):
-            return True, True, f"ブランチ {ref}（main より {ahead} 先）"
-    if repo.git("rev-list", "--branches", "--remotes", "--not", repo.main, *grep)[1]:
+            return True, True, f"ブランチ {ref.split('/', 2)[-1]}（main より {ahead} 先）"
+    if repo.git("rev-list", "--branches", "--remotes", "--not", repo.sha, *grep)[1]:
         return True, True, "main に入っていない commit"
     return False, bool(named or repo.git("rev-list", "--branches", "--remotes", *grep)[1]), ""
 
 
-def scope_problems(repo, table, known):
+def scope_problems(repo, table, known, unchecked, deadline):
     """手元とリモート追跡で同じ越境があっても、Issue とパスの組ごとに1回だけ名指しする。"""
     owners = {os.path.normpath(folder): name for name, folder in table.items() if folder}
     owners.pop(".", None)
     if not repo.sha or len(owners) < 2:
         return
-    refs = repo.git("for-each-ref", "--no-merged=" + repo.sha, "--format=%(objectname) %(refname)",
-                    "refs/heads", "refs/remotes")[1]
+    rc, refs = repo.git("for-each-ref", "--no-merged=" + repo.sha, "--format=%(objectname) %(refname)",
+                        "refs/heads", "refs/remotes", timeout=remaining(deadline))
+    if rc:
+        unchecked.append("越境を調べるブランチの一覧を取得できない")
+        return
     if not refs:
         return
     tips = {}
     for line in refs.split("\n"):
         tip, ref = line.split(" ", 1)
-        branch = ref.split("/", 3 if ref.startswith("refs/remotes/") else 2)[-1]
+        branch = repo.branch_name(ref)
         for ident in re.findall(rf"(?<![A-Z0-9]){ID}", branch.upper()):
             mine = known.get(ident, {}).get("milestone")
             if mine in owners.values():
-                tips.setdefault(tip, {})[ident] = mine
+                tips.setdefault(tip, {})[ident] = (mine, ref.split("/", 2)[-1])
 
     seen = set()
     for tip, issues in tips.items():
+        label = "、".join(f"{ident}（{branch}）" for ident, (_, branch) in issues.items())
+        rc, bases = repo.git("merge-base", "--all", repo.sha, tip, timeout=remaining(deadline))
+        if rc or not bases:
+            unchecked.append(f"{label} の分岐点が見つからない。浅いクローンなら履歴を深くする")
+            continue
+        if "\n" in bases:
+            unchecked.append(f"{label} の分岐点が複数ある。変更の範囲を確認する")
+            continue
         # テキストモードでは改行の違いや UTF-8 で読めない名前が潰れ、新しい越境を見落とす。
-        diff = subprocess.run(["git", "diff", "--no-renames", "--name-only", "-z", f"{repo.sha}...{tip}", "--"],
-                              cwd=repo.root, capture_output=True)
+        diff = subprocess.run(["git", "diff", "--no-renames", "--ignore-submodules=none", "--name-only",
+                               "-z", bases, tip, "--"], cwd=repo.root, capture_output=True, timeout=remaining(deadline))
         if diff.returncode:
+            unchecked.append(f"{label} の差分を取得できない")
             continue
         for raw in diff.stdout.split(b"\0"):
             path = os.fsdecode(raw)
-            folder = os.path.dirname(path)
+            folder = path                         # submodule ならディレクトリ自身が差分に出る。
             while folder and folder not in owners:
                 folder = os.path.dirname(folder)
             if not folder:
                 continue
             owner = owners[folder]
-            for ident, mine in issues.items():
+            for ident, (mine, _) in issues.items():
                 if owner != mine and (ident, raw) not in seen:
                     seen.add((ident, raw))
                     shown = repr(path)[1:-1]
@@ -601,7 +695,8 @@ def scope_problems(repo, table, known):
 
 
 def derive(repo, entry, fresh=False, wait=None):
-    d = {"problems": [], "front": [], "waiting": [], "backlog": 0, "linear": None, "issues": None}
+    deadline = time.monotonic() + wait if wait is not None else None
+    d = {"problems": [], "unchecked": [], "front": [], "waiting": [], "backlog": 0, "linear": None, "issues": None}
     acc = accept_at(repo, repo.sha, fresh, wait) if repo.sha else {"error": "commit がまだ無い"}
     d["accept_error"], results = acc.get("error"), acc.get("results")
     d["results"] = results
@@ -739,7 +834,12 @@ def derive(repo, entry, fresh=False, wait=None):
         if name not in table:
             P("module:" + name, f"Milestone「{name}」に対応するディレクトリが入口に無い")
 
-    d["problems"].extend(scope_problems(repo, table, known))
+    try:
+        d["problems"].extend(scope_problems(repo, table, known, d["unchecked"], deadline))
+    except subprocess.TimeoutExpired:
+        d["unchecked"].append("時間切れで、ブランチの越境を最後まで確認できなかった")
+    except OSError:
+        d["unchecked"].append("ブランチの越境を調べるための git が動かなかった")
 
     # Project の状態
     opened = [i for i in issues if i["type"] in OPEN]
@@ -792,15 +892,22 @@ def render(repo, entry, d):
             out.append(("待ち  " if n == 0 else "      ") + f"{i['id']} {i['title']}（{'、'.join(i['waits'])} 待ち）")
         if d["backlog"]:
             out.append(f"Backlog  {d['backlog']} 件（受入はまだ無い）")
+        if d["unchecked"]:
+            out.append(unchecked_notice(d))
         if d["problems"]:
             out.append("食い違い")
             out += ["  " + text for _, text in d["problems"]]
             out.append("  直し方は " + guide(repo) + " の「引き直す」")
-        else:
+        elif not d["unchecked"]:
             out.append("食い違い  なし")
     if entry.get("確認が要る"):
         out.append("確認が要る  " + entry["確認が要る"])
     return "\n".join(out)
+
+
+def unchecked_notice(d):
+    items = d["unchecked"]
+    return "未検査  " + " ／ ".join(items[:3]) + (f" ほか {len(items)-3} 件" if len(items) > 3 else "")
 
 
 def guide(repo):
@@ -839,6 +946,13 @@ def save(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
+
+
+def save_atomic(path, data):
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as folder:
+        temporary = os.path.join(folder, "data")
+        save(temporary, data)
+        os.replace(temporary, path)
 
 
 def result_problem(issue, results):
@@ -930,38 +1044,99 @@ def built_reviews(repo, d):
     return out
 
 
-def green_before(repo, issues, deadline):
+def first_parents(repo, done, deadline):
+    """新しい順に読み、ID ごとに一番古い出現だけ残す。途中の結果で着手を決めない。"""
+    cmd = ["git", "log", "--first-parent", "--no-show-signature", "-z", "--format=%H %P%n%B", repo.sha]
+    if remaining(deadline) == 0:
+        # main の受入だけで時間を使い切っても、前回同じ版で確かめた所在と結果は使える。
+        for home in repo.places():
+            hit = load(os.path.join(home, "first.json"))
+            if isinstance(hit, dict) and hit.get("main") == repo.sha:
+                parents = hit.get("parents")
+                if isinstance(parents, dict) and done <= parents.keys() and all(
+                        isinstance(parents[i], str) and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})?", parents[i])
+                        for i in done):
+                    return {i: parents[i] for i in sorted(done)}
+        raise subprocess.TimeoutExpired(cmd, TIMEOUT)
+    first, root, rest = {}, "", b""
+    with subprocess.Popen(cmd, cwd=repo.root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as p:
+        try:
+            while True:
+                if remaining(deadline) == 0 or not select.select([p.stdout], [], [], remaining(deadline))[0]:
+                    raise subprocess.TimeoutExpired(cmd, TIMEOUT)
+                chunk = os.read(p.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                *records, rest = (rest + chunk).split(b"\0")
+                for record in records:
+                    header, _, body = record.partition(b"\n")
+                    commit, _, parents = header.decode("ascii").partition(" ")
+                    parent = parents.partition(" ")[0]
+                    if not parent:
+                        root = commit
+                    for ident in re.findall(rf"(?<![A-Z0-9]){ID}", body.decode("utf-8", "replace").upper()):
+                        if ident in done:
+                            first[ident] = parent
+            if p.wait(timeout=remaining(deadline)) or rest or not root:
+                raise OSError("第1親の履歴を取得できない")
+        finally:
+            if p.poll() is None:
+                p.kill()
+    rc, path = repo.git("rev-parse", "--git-path", "shallow", timeout=remaining(deadline))
+    if rc:
+        raise OSError("履歴の境界を確認できない")
+    try:
+        with open(os.path.join(repo.root, path), encoding="ascii") as f:
+            if any(line.strip() == root for line in f):
+                raise OSError("浅いクローンのため最初の着手が不明。履歴を深くする")
+    except FileNotFoundError:
+        pass
+    if repo.store:
+        try:
+            save_atomic(os.path.join(repo.store, "first.json"),
+                        {"main": repo.sha, "parents": {i: first.get(i, "") for i in done}})
+        except OSError:
+            pass  # 所在を残せなくても、今読み切った履歴は使える。
+    return first
+
+
+def green_before(repo, issues, deadline, unchecked, fresh=False):
     """main に初めて ID が出た commit の第1親で、当時の入口から受入を走らせる。"""
-    done = {i["id"] for i in issues if i["type"] == "completed" and not i["archived"]}
+    done = {i["id"] for i in issues if i["type"] == "completed" and not i["archived"] and i["kind"] == "自動"}
     if not done or not repo.sha:
         return
-    rc, log = repo.git("log", "--first-parent", "--reverse", "-z", "--format=%P%x00%B", repo.sha)
-    if rc:
+    try:
+        first = first_parents(repo, done, deadline)
+    except subprocess.TimeoutExpired:
+        unchecked.append("時間切れで、実装前の版を特定できなかった")
         return
-    fields = iter(log.split("\0"))
+    except (OSError, ValueError) as e:
+        unchecked.append("実装前の版を特定できない（" + str(e) + "）")
+        return
     versions = {}
-    for parents, message in zip(fields, fields):
-        for ident in re.findall(rf"(?<![A-Z0-9]){ID}", message.upper()):
-            if ident in done:
-                done.remove(ident)
-                if parents:
-                    versions.setdefault(parents.split()[0], []).append(ident)
-        if not done:
-            break
+    for ident, parent in first.items():
+        if parent:
+            versions.setdefault(parent, []).append(ident)
+    pending = 0
     for sha, ids in versions.items():
-        wait = None if deadline is None else max(0, deadline - time.monotonic())
-        acc = accept_at(repo, sha, wait=wait, historical=True)
+        acc = accept_at(repo, sha, fresh=fresh, wait=remaining(deadline), historical=True)
+        if acc.get("pending"):
+            pending += len(ids)
+        elif acc.get("error"):
+            unchecked.append(f"実装前（{sha[:7]}）の受入を確認できなかった。{acc['error']}")
         results = acc.get("results", {})
         for ident in ids:
             if results.get(ident, {}).get("ok"):
                 yield "before:" + ident, f"{ident} 受入が実装の前（{sha[:7]}）から緑。実装を確かめられるか見直す"
+    if pending:
+        unchecked.append(f"実装前の受入 {pending} 件は時間切れ。完了した結果は次の呼び出しで使う")
 
 
 def cmd_status(repo, entry, hook, fresh):
     wait = TIMEOUT if hook.get("hook_event_name") else None
     deadline = time.monotonic() + wait if wait is not None else None
     d = derive(repo, entry, fresh, wait)
-    d["problems"].extend(green_before(repo, d["issues"] or [], deadline))
+    d["problems"].extend(green_before(repo, d["issues"] or [], deadline, d["unchecked"], fresh))
     text = render(repo, entry, d)
     path = session_file(repo, hook)
     if path and not d["linear"]:
@@ -1022,6 +1197,9 @@ def cmd_check(repo, entry, hook):
                             f"commit されていない変更が {len(own)} 件ある（{'、'.join(own[:10])}{' ほか' if len(own) > 10 else ''}）。"
                             "commit するか、捨てる（Issueの仕事なら、メッセージに Issue ID を入れる）"))
     if not new:
+        if d["unchecked"]:
+            notice = unchecked_notice(d)
+            print(json.dumps({"systemMessage": notice}, ensure_ascii=False) if as_hook else notice)
         return 0
     lines = "\n".join("  " + t for _, t in new)
     digest = hashlib.sha256("\n".join(sorted(k for k, _ in new)).encode()).hexdigest()[:16]
@@ -1057,6 +1235,7 @@ def wellformed_faults(repo, entry, d):
     if d["linear"]:
         faults.append(linear_hint("Linearに届かない: " + d["linear"]))
     faults += [text for _, text in d["problems"]]
+    faults += d["unchecked"]
     if d["issues"] is not None and not d["front"] and not d["waiting"]:
         faults.append("前線が無い（受入を持つ、開いているIssueが無い）")
     if d["issues"] is not None:
@@ -1125,7 +1304,8 @@ def cmd_gate(repo, base):
     start = repo.git("merge-base", base or repo.sha or "HEAD", "HEAD")[1] if (base or repo.sha) else ""
     if start == repo.head:
         start = repo.rev("HEAD~1")
-    baseline = accept_at(repo, start) if start else {"absent": True, "error": "基準の版が無い"}
+    # 旧版では過去版の検査と通常の検査が同じ結果を残した。基準の版も gate 自身で確かめる。
+    baseline = accept_at(repo, start, fresh=True) if start else {"absent": True, "error": "基準の版が無い"}
     if baseline.get("error") and not baseline.get("absent"):
         print("基準の版の受入を走らせられなかった: " + baseline["error"])
         return 1

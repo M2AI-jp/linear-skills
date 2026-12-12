@@ -112,6 +112,9 @@ class NamedTest(unittest.TestCase):
         self.assertIn("DEMO-2 題 DEMO-2 … Done なのに受入が落ちている", out)
 
     def test_a_project_with_everything_done_and_green_is_to_be_completed(self):
+        # この試験の入口はリポジトリ外の harness を呼ぶ。実装前の赤は当時の main で確かめておく。
+        self.project(self.issues)
+        self.assertIn("未実装 1", self.status())
         self.w.accept("DEMO-2", True)
         sha = self.w.commit("DEMO-2 を実装する")
         self.issues[1] = issue("DEMO-2", "completed", self.w.auto("DEMO-2", sha))

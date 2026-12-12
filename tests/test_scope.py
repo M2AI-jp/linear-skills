@@ -8,6 +8,7 @@ import json
 import os
 import re
 import unittest
+from pathlib import Path
 
 import tests.test_harness as base
 
@@ -181,6 +182,79 @@ class ScopeTest(unittest.TestCase):
         self.w.write("lib/util.txt", "v3\n")
         self.w.commit()
         self.assert_clean()
+
+    def test_a_tag_named_main_does_not_replace_the_real_branch(self):
+        self.branch("demo-2-list", {"lib/util.txt": "ok"})
+        self.w.git("tag", "main", "HEAD")
+        self.w.git("merge", "-q", "--ff-only", "demo-2-list")
+        self.assert_clean()
+
+    def test_a_local_origin_main_cannot_shadow_the_remote_tracking_branch(self):
+        sha = self.branch("demo-2-list", {"lib/util.txt": "ok"})
+        self.w.git("update-ref", "refs/remotes/origin/main", sha)
+        self.w.git("branch", "origin/main", "main")
+        self.w.git("checkout", "--detach", "-q", sha)
+        self.w.git("branch", "-D", "main")
+        self.assert_clean()
+
+    def test_issue_in_the_remote_name_does_not_identify_the_branch(self):
+        sha = self.branch("maintenance", {"lib/util.txt": "ok"})
+        self.w.git("remote", "add", "team/demo-2", self.w.repo)
+        self.w.git("update-ref", "refs/remotes/team/demo-2/maintenance", sha)
+        self.assert_clean()
+
+    def test_missing_merge_base_is_reported_until_history_is_available(self):
+        w = self.w
+        self.branch("demo-2-list", {"lib/util.txt": "changed"})
+        w.write("app/main.txt", "main only")
+        head = w.commit("main")
+        for issue in self.issues:
+            if "自動" in issue["description"]:
+                issue["description"] = w.auto(issue["identifier"], head)
+        self.linear("DEMO-2")
+        clone = Path(w.dir, "short")
+        w.git("clone", "-q", "--depth=1", "--no-single-branch", Path(w.repo).as_uri(), str(clone))
+        out = w.run("status", cwd=clone)[1]
+        self.assertIn("未検査", out)
+        self.assertIn("origin/demo-2-list", out)
+        self.assertNotIn("食い違い  なし", out)
+        w.git("-C", str(clone), "fetch", "--unshallow")
+        self.assert_named(problems(w.run("status", cwd=clone)[1]), "DEMO-2", "lib/util.txt")
+
+    def test_two_merge_bases_do_not_blame_an_already_shared_change(self):
+        w = self.w
+        self.branch("left", {"lib/util.txt": "left"})
+        self.branch("right", {"lib/mail/send.txt": "right"})
+        w.git("merge", "-q", "--ff-only", "left")
+        w.git("merge", "-q", "--no-ff", "right", "-m", "統合1")
+        w.git("checkout", "-q", "-b", "DEMO-2", "right")
+        w.git("merge", "-q", "--no-ff", "left", "-m", "統合2")
+        w.write("app/mine", "ok")
+        w.commit()
+        w.git("checkout", "-q", "main")
+        self.linear("DEMO-2")
+        out = self.status()
+        self.assertIn("分岐点が複数", out)
+        self.assertNotIn("lib/", out)
+
+    def test_gitlink_exactly_at_the_module_root_belongs_to_that_module(self):
+        w = self.w
+        source = base.World(entry=False)
+        self.addCleanup(source.close)
+        first = source.commit("first")
+        source.write("app/main.txt", "second")
+        second = source.commit("second")
+        w.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", source.repo, "other")
+        w.git("-C", "other", "checkout", "-q", first)
+        path = Path(w.repo, "AGENTS.md")
+        w.write("AGENTS.md", path.read_text().replace("lib = 共通", "other = 共通"))
+        w.commit("配置")
+        w.git("checkout", "-q", "-b", "DEMO-2")
+        w.git("-C", "other", "checkout", "-q", second)
+        w.commit("更新")
+        w.git("checkout", "-q", "--recurse-submodules", "main")
+        self.linear("DEMO-2")
+        self.assert_named(problems(self.status()), "DEMO-2", "other")
 
     def test_only_a_new_violation_stops_the_session(self):
         # Todo のままブランチを作ったことだけで止まる余地をなくす。
