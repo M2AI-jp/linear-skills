@@ -8,6 +8,7 @@
 import json
 import os
 import re
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -179,6 +180,24 @@ class BeforeTest(unittest.TestCase):
         self.w.linear(self.issues)
         self.check_names(self.status(), {"DEMO-5", "DEMO-30"}, opened="DEMO-7")
 
+    def test_signature_output_is_not_a_parent_commit(self):
+        # git に署名欄を付けさせる。鍵も gpg のインストールも要らない。
+        w = self.w
+        w.write(".git/test-gpg", """#!/bin/sh
+cat >/dev/null
+echo 'gpg: test signature' >&2
+echo '[GNUPG:] SIG_CREATED D 1 10 00 11111 test' >&2
+echo '-----BEGIN PGP SIGNATURE-----'
+echo 'test'
+echo '-----END PGP SIGNATURE-----'
+""", True)
+        w.git("config", "gpg.program", os.path.join(w.repo, ".git", "test-gpg"))
+        w.git("config", "log.showSignature", "true")
+        parent = w.git("rev-parse", "HEAD")
+        w.git("commit", "--allow-empty", "-S", "-m", "DEMO-4 を実装")
+        self.assertIn("gpg: test signature", w.git("log", "-1", "--format=%P"))
+        self.assertTrue(named(self.status(), "DEMO-4", parent))
+
 
 class HookTest(unittest.TestCase):
     """main の受入が、フックの待つ時間（2秒）に終わらない。その間に、別の版の実行を始めて、main の実行を止めない。"""
@@ -201,7 +220,8 @@ class HookTest(unittest.TestCase):
         self.placed = w.commit("受入を置く")
         w.write("app/three.txt", "3\n")
         self.head = w.commit("DEMO-3 を実装")
-        w.linear([base.issue(ident, "completed", w.auto(ident, self.placed)) for ident in ("DEMO-1", "DEMO-3")])
+        w.linear([base.issue(ident, "completed", w.auto(ident, self.placed)) for ident in ("DEMO-1", "DEMO-3")],
+                 status="completed")
 
     def context(self):
         rc, out = self.w.run("status", hook=START, env=self.env)
@@ -210,6 +230,36 @@ class HookTest(unittest.TestCase):
 
     def until(self, check, seconds=90):
         return slow.SlowAcceptanceTest.until(self, check, seconds)
+
+    def test_an_unfinished_earlier_run_is_visible_until_it_finishes(self):
+        # check は main だけを走らせる。次の status は実装前の版だけを待つ。
+        Path(self.release).touch()
+        self.assertEqual(self.w.run("check", env=self.env), (0, ""))
+        Path(self.release).unlink()
+        out = self.context()
+        Path(self.release).touch()
+        self.until(lambda: named(self.context(), "DEMO-3", self.placed))
+        self.assertIn("受入  緑 2 ／ 赤 0", out)
+        self.assertNotIn("食い違い  なし", out)
+        self.assertRegex(out, r"実装前.*(未確認|確認中|途中)")
+
+    def test_status_joins_the_gate_checking_the_same_parent(self):
+        # gate がマージ前の版で待っている間に status もその版を見る。
+        gate = subprocess.Popen([base.HARNESS, "gate", "main"], cwd=self.w.repo,
+                                env={**base.ENV, **self.env}, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        try:
+            runs = Path(self.runs)
+            self.until(lambda: runs.exists() and f"{self.placed} start" in runs.read_text(), 10)
+            self.env["RELEASE"] = self.w.fixture  # status が走らせる main はすぐ終わる
+            out = self.context()
+        finally:
+            Path(self.release).touch()
+            report = gate.communicate(timeout=30)[0]
+        self.assertEqual(gate.returncode, 0, report)
+        self.assertIn("受入  緑 2 ／ 赤 0", out)
+        self.assertTrue(named(self.context(), "DEMO-3", self.placed))
+        self.assertEqual(runs.read_text().splitlines().count(f"{self.placed} start"), 1)
 
     def test_the_main_run_is_not_stopped_and_the_earlier_version_is_named_later(self):
         def runs():
