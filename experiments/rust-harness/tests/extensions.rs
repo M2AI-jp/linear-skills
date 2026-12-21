@@ -1,0 +1,184 @@
+//! Rust-only extensions and process cleanup. Shared behavior is covered by parity.py.
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Command, Stdio},
+    thread,
+    time::Duration,
+};
+
+const HARNESS: &str = env!("CARGO_BIN_EXE_harness");
+const SCAN: &str = "--check-test-tampering";
+
+fn git(root: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .current_dir(root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+fn write(root: &Path, path: &str, code: &str) {
+    let file = root.join(path);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, code).unwrap();
+}
+
+fn commit(root: &Path) {
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "test"]);
+}
+
+fn harness(root: &Path) -> Command {
+    let mut cmd = Command::new(HARNESS);
+    cmd.current_dir(root)
+        .env("PIDFILE", root.join("pid"))
+        .env("HARNESS_TIMEOUT", "1")
+        .env_remove("LINEAR_API_KEY")
+        .env_remove("CODEX_SANDBOX")
+        .env_remove("CODEX_SANDBOX_NETWORK_DISABLED");
+    cmd
+}
+
+fn run(root: &Path, args: &[&str], expected: i32) -> String {
+    let out = harness(root).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(expected), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn scan_acceptance_inline_and_untracked_tests_before_running_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-qb", "main"]);
+    write(root, "accept/T-1_test", "assert x\nassert y\n");
+    write(root, "src/lib.rs", "#[test]\nfn f() { assert!(ok); }\n");
+    commit(root);
+    git(root, &["switch", "-qc", "work"]);
+    write(root, "accept/T-1_test", "assert x\n");
+    write(
+        root,
+        "src/lib.rs",
+        "#[test]\n#[ignore]\nfn f() { assert!(ok); }\n",
+    );
+    commit(root);
+    write(root, "tests/未追跡 file.py", "pytest.skip('reason')\n");
+    let findings = run(root, &["gate", "main", SCAN], 1);
+    assert!(findings.contains("accept/T-1_test … アサーション削除"));
+    assert!(findings.contains("src/lib.rs … #[ignore] の追加"));
+    assert!(findings.contains("tests/未追跡 file.py … skip の追加"));
+}
+
+#[test]
+fn scan_excludes_comments_literals_production_and_unchanged_skips() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-qb", "main"]);
+    write(root, "tests/demo.py", "pytest.skip('unchanged')\n");
+    write(root, "tests/example.rs", "assert_eq!(a, b);\n");
+    commit(root);
+    write(
+        root,
+        "tests/demo.py",
+        "pytest.skip('unchanged')\n# skip\nprint('skip')\n",
+    );
+    write(root, "app/main.py", "skip()\n");
+    write(root, "src/lib.rs", "fn production() { data.skip(3); }\n");
+    write(
+        root,
+        "tests/example.rs",
+        "// #[ignore]\nassert_eq!(a, b);\n",
+    );
+    assert_eq!(run(root, &[SCAN], 0), "");
+    fs::remove_file(root.join("tests/example.rs")).unwrap();
+    assert!(run(root, &[SCAN], 1).contains("tests/example.rs … アサーション削除"));
+    assert!(run(root, &[SCAN, "no-such-ref"], 1).contains("検査ができなかった"));
+}
+
+// The shell exits on TERM, but its child ignores TERM and closes both pipes.
+// Waiting on just the shell or stopping when pipes close would leak this child.
+fn slow(root: &Path) {
+    let name = "accept/T-1_test";
+    write(
+        root,
+        name,
+        r#"#!/bin/sh
+sh -c 'trap "" TERM; echo $$ > "$PIDFILE"; exec sleep 20' >/dev/null 2>&1 &
+wait
+"#,
+    );
+    fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn assert_child_gone(root: &Path) {
+    let pid = fs::read_to_string(root.join("pid"))
+        .unwrap()
+        .trim()
+        .parse::<i32>()
+        .unwrap();
+    assert!(pid > 1);
+    for _ in 0..100 {
+        if unsafe { libc::kill(pid, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("descendant {pid} still exists");
+}
+
+#[test]
+fn timeout_cleans_up_grandchildren_with_closed_pipes() {
+    let dir = tempfile::tempdir().unwrap();
+    slow(dir.path());
+    assert!(run(dir.path(), &["accept"], 1).contains("1 秒で終わらなかった"));
+    assert_child_gone(dir.path());
+}
+
+#[test]
+fn advancing_main_cancels_nested_groups_even_with_closed_pipes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-qb", "main"]);
+    slow(root);
+    write(root, "AGENTS.md", &format!(
+        "## 進め方\n- 正本: https://linear.app/test/project/p-123\n- Linearの叩き方: `cat mock.json`\n- 受入: `HARNESS_TIMEOUT=60 \"{HARNESS}\" accept`\n"));
+    write(
+        root,
+        "mock.json",
+        r#"{"data":{"project":{"id":"p"},"issues":{"nodes":[]}}}"#,
+    );
+    commit(root);
+    let mut hook = harness(root)
+        .args(["status", "--hook"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    hook.stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"hook_event_name":"SessionStart","session_id":"s"}"#)
+        .unwrap();
+    let out = hook.wait_with_output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("走らせ続けている"),
+        "{out:?}"
+    );
+    assert!(root.join("pid").exists());
+    write(root, "accept/T-1_test", "#!/bin/sh\nexit 0\n");
+    commit(root);
+    run(root, &["status"], 0);
+    assert_child_gone(root);
+}
