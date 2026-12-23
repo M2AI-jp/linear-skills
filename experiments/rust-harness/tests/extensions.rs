@@ -352,3 +352,21 @@ fn scan_sees_assertions_removed_after_a_shell_glob() {
     );
     assert!(found.contains("アサーション削除"), "{found}");
 }
+
+#[test]
+fn scan_survives_escaped_char_literals() {
+    // 末尾に改行の無いエスケープ文字で、異常終了しない。
+    scan_after(
+        "src/lib.rs",
+        "fn a() {}\n",
+        |root| write(root, "src/lib.rs", "const C: char = '\\n'"),
+        0,
+    );
+    // '\'' の直後の文字列で、同じ行の assert を見失わない。
+    scan_after(
+        "tests/q.rs",
+        "assert!(x);\n",
+        |root| write(root, "tests/q.rs", "let q=['\\'','\"']; assert!(x);\n"),
+        0,
+    );
+}

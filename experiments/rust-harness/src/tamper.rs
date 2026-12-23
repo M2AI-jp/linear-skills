@@ -207,16 +207,12 @@ fn strip_comments_and_strings(rust: bool, blocks: bool, text: &str) -> String {
         if b == b'\'' {
             if rust {
                 if bytes.get(i + 1) == Some(&b'\\') {
-                    let mut j = i + 2;
-                    while j < bytes.len() && bytes[j] != b'\n' && j - i <= 12 {
-                        if bytes[j] == b'\'' {
-                            out.push(' ');
-                            i = j + 1;
-                            break;
-                        }
-                        j += 1;
-                    }
-                    if i <= j && j < bytes.len() && bytes[j] == b'\'' {
+                    // エスケープされた1文字（i + 2）の後ろから、閉じる引用符を探す。
+                    let end = bytes.len().min(i + 13);
+                    let close = (i + 3..end).find(|&j| matches!(bytes[j], b'\'' | b'\n'));
+                    if let Some(j) = close.filter(|&j| bytes[j] == b'\'') {
+                        out.push(' ');
+                        i = j + 1;
                         continue;
                     }
                 } else if let Some(ch) = text[i + 1..].chars().next() {
