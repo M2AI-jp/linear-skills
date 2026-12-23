@@ -174,9 +174,6 @@ pub(crate) fn run_accept(
         let cmd = format!("exec './accept/{}'", name.replace('\'', "'\\''"));
         let (rc, out, err) =
             execute(&cmd).unwrap_or_else(|error| (None, String::new(), error.to_string()));
-        if crate::process::terminated() {
-            return 128 + libc::SIGTERM;
-        }
         let color = if rc == Some(0) { "緑" } else { "赤" };
         emit(format!("{color} {} {description}", id.as_str()));
         if rc != Some(0) {

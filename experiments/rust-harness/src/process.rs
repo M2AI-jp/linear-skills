@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
+/// SIGTERM を受けたときの巻き戻し。Python 版の SystemExit と同じく、
+/// 一時フォルダなどは片づけ、以後の出力も状態の書き込みもしない。
+pub struct Terminated;
+
 pub fn terminated() -> bool {
     STOP.load(Ordering::Relaxed)
 }
@@ -205,9 +209,14 @@ fn sh_with(
             (output, timer.join().unwrap())
         })
     };
+    #[cfg(target_os = "linux")]
     if expired {
-        #[cfg(target_os = "linux")]
         reap_group(group, 0);
+    }
+    if terminated() {
+        std::panic::resume_unwind(Box::new(Terminated));
+    }
+    if expired {
         return Ok((None, String::new(), format!("{timeout} 秒で終わらなかった")));
     }
     let out = output?;

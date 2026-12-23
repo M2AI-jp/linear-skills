@@ -220,9 +220,13 @@ fn run(mut args: Vec<String>) -> i32 {
 }
 
 fn main() {
-    let code = run(env::args().skip(1).collect());
-    if process::terminated() {
-        std::process::exit(128 + libc::SIGTERM);
-    }
+    let args = env::args().skip(1).collect();
+    let code = std::panic::catch_unwind(|| run(args)).unwrap_or_else(|cause| {
+        if cause.is::<process::Terminated>() {
+            128 + libc::SIGTERM
+        } else {
+            std::panic::resume_unwind(cause)
+        }
+    });
     std::process::exit(code);
 }

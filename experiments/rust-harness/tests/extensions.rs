@@ -264,3 +264,39 @@ exit 0
     assert!(out.contains("緑 T-1"), "{out}");
     assert_child_gone(root);
 }
+
+#[test]
+fn sigterm_during_a_linear_call_prints_nothing_like_python() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-qb", "main"]);
+    write(root, "AGENTS.md", "## 進め方\n- 正本: https://linear.app/test/project/p-123\n- Linearの叩き方: `touch started; sleep 10`\n- 受入: `true`\n");
+    commit(root);
+    for args in [&["status"][..], &["check", "--hook"]] {
+        let _ = fs::remove_file(root.join("started"));
+        let mut child = harness(root)
+            .env("HARNESS_TIMEOUT", "30")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"hook_event_name":"Stop","session_id":"s"}"#)
+            .unwrap();
+        for _ in 0..500 {
+            if root.join("started").exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(143), "{args:?} {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{args:?}");
+    }
+}

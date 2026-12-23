@@ -266,6 +266,8 @@ pub(crate) fn worker(sha: &str, isolated: bool) -> io::Result<()> {
     let run = json!({"pid":std::process::id(),"isolated":isolated});
     serde_json::to_writer(&mut mark, &run)?;
     let _ = writeln!(io::stdout(), "started");
+    // SIGTERM で巻き戻るときも印を消す。mark より先に解放されるので、ロック中に消える。
+    let _cleanup = RemoveIfTerminated(&path);
     let result = if isolated {
         match tempfile::tempdir_in(&dir) {
             Ok(tree) => accept_run(&repo, sha, None, tree.path()),
@@ -274,11 +276,17 @@ pub(crate) fn worker(sha: &str, isolated: bool) -> io::Result<()> {
     } else {
         accept_run(&repo, sha, None, &home.join("tree"))
     };
-    if crate::process::terminated() {
-        let _ = fs::remove_file(&path);
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "terminated"));
-    }
     publish(&dir, sha, mark, run, result)
+}
+
+struct RemoveIfTerminated<'a>(&'a Path);
+
+impl Drop for RemoveIfTerminated<'_> {
+    fn drop(&mut self) {
+        if crate::process::terminated() {
+            let _ = fs::remove_file(self.0);
+        }
+    }
 }
 
 fn publish(dir: &Path, sha: &str, mut mark: File, mut run: Value, result: Value) -> io::Result<()> {
