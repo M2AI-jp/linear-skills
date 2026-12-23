@@ -154,8 +154,16 @@ pub(crate) fn run_accept(
     mut execute: impl FnMut(&str) -> io::Result<(Option<i32>, String, String)>,
     mut emit: impl FnMut(String),
 ) -> i32 {
-    let Ok(entries) = fs::read_dir(dir) else {
+    if !dir.is_dir() {
         return 0;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            // 受入を1本も見られないまま、緑（終了コード0）にしない。
+            eprintln!("accept/ を読めない: {error}");
+            return 1;
+        }
     };
     let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     paths.sort();
@@ -196,6 +204,7 @@ fn github(repo: &Repo) -> bool {
 
 fn hook_target(repo: &Repo) -> (String, Option<PathBuf>) {
     let exe = env::current_exe().expect("harness のパスを取得できなかった");
+    let exe = exe.canonicalize().unwrap_or(exe);
     let relative = exe.strip_prefix(&repo.root).ok().map(Path::to_owned);
     let path = relative.as_deref().unwrap_or(&exe).to_string_lossy();
     let escaped = path

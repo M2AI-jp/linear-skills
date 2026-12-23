@@ -3,13 +3,22 @@
 use std::io::{self, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{self, Command, Stdio};
+use std::process::Command;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 static STOP: AtomicBool = AtomicBool::new(false);
+
+/// SIGTERM を受けたときの巻き戻し。Python 版の SystemExit と同じく、
+/// 一時フォルダなどは片づけ、以後の出力も状態の書き込みもしない。
+pub struct Terminated;
+
+pub fn terminated() -> bool {
+    STOP.load(Ordering::Relaxed)
+}
 
 extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
@@ -38,9 +47,6 @@ impl HandleTerm {
 impl Drop for HandleTerm {
     fn drop(&mut self) {
         unsafe { libc::sigaction(libc::SIGTERM, &self.0, std::ptr::null_mut()) };
-        if STOP.load(Ordering::Relaxed) {
-            process::exit(128 + libc::SIGTERM);
-        }
     }
 }
 
@@ -176,36 +182,49 @@ fn sh_with(
     }
     let mut child = command.spawn()?;
     let group = child.id() as libc::pid_t;
-    let (output, expired) = thread::scope(|scope| {
-        let (sender, done) = mpsc::channel();
-        let timer = scope.spawn(move || {
-            timed_out(
-                |sig| signal(group, sig),
-                Duration::from_secs(timeout),
-                cascade,
-                done,
-            )
-        });
-        let writer = input.map(|text| {
-            let mut pipe = child.stdin.take().unwrap();
-            scope.spawn(move || {
-                // As with communicate(), the command can exit before consuming all input.
-                let _ = pipe.write_all(text.as_bytes());
-            })
-        });
-        let output = child.wait_with_output();
-        if let Some(writer) = writer {
-            writer.join().unwrap();
-        }
-        drop(sender);
-        (output, timer.join().unwrap())
-    });
+    let (output, expired) = {
+        let signal_ref = &mut signal;
+        thread::scope(|scope| {
+            let (sender, done) = mpsc::channel();
+            let timer = scope.spawn(move || {
+                timed_out(
+                    |sig| signal_ref(group, sig),
+                    Duration::from_secs(timeout),
+                    cascade,
+                    done,
+                )
+            });
+            let writer = input.map(|text| {
+                let mut pipe = child.stdin.take().unwrap();
+                scope.spawn(move || {
+                    // As with communicate(), the command can exit before consuming all input.
+                    let _ = pipe.write_all(text.as_bytes());
+                })
+            });
+            let output = child.wait_with_output();
+            if let Some(writer) = writer {
+                writer.join().unwrap();
+            }
+            drop(sender);
+            (output, timer.join().unwrap())
+        })
+    };
+    #[cfg(target_os = "linux")]
     if expired {
-        #[cfg(target_os = "linux")]
         reap_group(group, 0);
+    }
+    if terminated() {
+        std::panic::resume_unwind(Box::new(Terminated));
+    }
+    if expired {
         return Ok((None, String::new(), format!("{timeout} 秒で終わらなかった")));
     }
     let out = output?;
+    if unsafe { libc::killpg(group, 0) } == 0 {
+        let _ = signal(group, libc::SIGKILL);
+        #[cfg(target_os = "linux")]
+        reap_group(group, libc::WNOHANG);
+    }
     let code = out
         .status
         .code()

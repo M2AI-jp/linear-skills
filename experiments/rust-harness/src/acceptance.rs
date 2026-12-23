@@ -64,31 +64,32 @@ pub(crate) fn acceptance_command(repo: &Repo, sha: &str) -> String {
 }
 
 fn prepare(repo: &Repo, sha: &str, tree: &Path) -> bool {
-    if tree.is_symlink() || tree.join(".git").is_symlink() {
+    if tree.is_symlink() || tree.join(".git").is_symlink() || tree.is_file() {
         return false;
     }
-    if !tree.join(".git").is_dir() {
+    let clone_fresh = || {
         if tree.is_dir() && fs::remove_dir_all(tree).is_err() {
             return false;
         }
-        if repo
-            .git(&[
-                "clone",
-                "-q",
-                "--shared",
-                "--no-checkout",
-                "--",
-                &repo.root.to_string_lossy(),
-                &tree.to_string_lossy(),
-            ])
-            .0
-            != 0
-        {
-            return false;
-        }
+        repo.git(&[
+            "clone",
+            "-q",
+            "--shared",
+            "--no-checkout",
+            "--",
+            &repo.root.to_string_lossy(),
+            &tree.to_string_lossy(),
+        ])
+        .0 == 0
+    };
+    let checkout_clean = || {
+        git(tree, &["checkout", "-q", "--force", "--detach", sha]).0 == 0
+            && git(tree, &["clean", "-ffdx"]).0 == 0
+    };
+    if tree.join(".git").is_dir() && checkout_clean() {
+        return true;
     }
-    git(tree, &["checkout", "-q", "--force", "--detach", sha]).0 == 0
-        && git(tree, &["clean", "-ffdx"]).0 == 0
+    clone_fresh() && checkout_clean()
 }
 
 fn failed(e: io::Error) -> Value {
@@ -141,7 +142,7 @@ fn cached(repo: &Repo, sha: &str) -> Option<Value> {
 }
 
 fn locked(file: &File) -> io::Result<bool> {
-    match file.try_lock() {
+    match file.try_lock_shared() {
         Ok(()) => {
             file.unlock()?;
             Ok(false)
@@ -189,8 +190,10 @@ fn stop_old(path: &Path, mut send: impl FnMut(i32, i32) -> bool) -> io::Result<b
 }
 
 fn signal_worker(pid: i32, sig: i32) -> bool {
-    // Our workers (and Python workers) are session leaders.
-    unsafe { libc::getsid(pid) == pid && libc::kill(pid, sig) == 0 }
+    // Our workers (and Python workers) are session and process-group leaders.
+    unsafe {
+        libc::getsid(pid) == pid && (libc::killpg(pid, sig) == 0 || libc::kill(pid, sig) == 0)
+    }
 }
 
 fn cancel_older(
@@ -263,6 +266,8 @@ pub(crate) fn worker(sha: &str, isolated: bool) -> io::Result<()> {
     let run = json!({"pid":std::process::id(),"isolated":isolated});
     serde_json::to_writer(&mut mark, &run)?;
     let _ = writeln!(io::stdout(), "started");
+    // SIGTERM で巻き戻るときも印を消す。mark より先に解放されるので、ロック中に消える。
+    let _cleanup = RemoveIfTerminated(&path);
     let result = if isolated {
         match tempfile::tempdir_in(&dir) {
             Ok(tree) => accept_run(&repo, sha, None, tree.path()),
@@ -272,6 +277,16 @@ pub(crate) fn worker(sha: &str, isolated: bool) -> io::Result<()> {
         accept_run(&repo, sha, None, &home.join("tree"))
     };
     publish(&dir, sha, mark, run, result)
+}
+
+struct RemoveIfTerminated<'a>(&'a Path);
+
+impl Drop for RemoveIfTerminated<'_> {
+    fn drop(&mut self) {
+        if crate::process::terminated() {
+            let _ = fs::remove_file(self.0);
+        }
+    }
 }
 
 fn publish(dir: &Path, sha: &str, mut mark: File, mut run: Value, result: Value) -> io::Result<()> {
