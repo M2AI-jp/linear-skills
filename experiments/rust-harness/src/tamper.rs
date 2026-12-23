@@ -290,7 +290,7 @@ fn scan(path: &str, text: &str) -> Counts {
     });
     static TAUTOLOGY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"\b(?:debug_|prop_)?assert!\s*\(\s*true\s*\)|\bassert\s+(?:True|1)\b|\b(?:debug_|prop_)?assert_eq!\s*\(\s*([A-Za-z0-9_.()\[\]]+)\s*,\s*([A-Za-z0-9_.()\[\]]+)\s*\)",
+            r"\b(?:debug_|prop_)?assert!\s*\(\s*true\s*\)|\bassert\s+(?:True|1)\s*(?:[,;]|$)|\b(?:debug_|prop_)?assert_eq!\s*\(\s*([A-Za-z0-9_.()\[\]]+)\s*,\s*([A-Za-z0-9_.()\[\]]+)\s*\)",
         )
         .unwrap()
     });

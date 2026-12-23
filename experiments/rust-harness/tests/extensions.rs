@@ -370,3 +370,13 @@ fn scan_survives_escaped_char_literals() {
         0,
     );
 }
+
+#[test]
+fn scan_does_not_treat_a_reversed_comparison_as_a_tautology() {
+    scan_after(
+        "tests/demo.py",
+        "assert len(x) == 1\n",
+        |root| write(root, "tests/demo.py", "assert 1 == len(x)\n"),
+        0,
+    );
+}
