@@ -16,16 +16,10 @@ fn test_path(path: &str) -> bool {
         || name.starts_with("test.")
         || name.starts_with("tests.")
         || name.starts_with("spec.")
-        || [
-            "_test.", ".test.", "_tests.", ".tests.", "_spec.", ".spec.",
-        ]
-        .iter()
-        .any(|suffix| name.contains(suffix))
-        || path
-            .rsplit('/')
-            .next()
-            .unwrap_or(path)
-            .contains("Test.")
+        || ["_test.", ".test.", "_tests.", ".tests.", "_spec.", ".spec."]
+            .iter()
+            .any(|suffix| name.contains(suffix))
+        || path.rsplit('/').next().unwrap_or(path).contains("Test.")
 }
 
 fn is_accept_script(path: &str) -> bool {
@@ -101,7 +95,8 @@ fn strip_comments_and_strings(rust: bool, text: &str) -> String {
         }
         // Rust raw string literals: `r"..."`, `r#"..."#`, `br#"..."#`.
         if rust {
-            let prev_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let prev_ident =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             if !prev_ident {
                 if let Some((hashes, after_quote)) = raw_string_hashes(bytes, i) {
                     out.push(' ');
@@ -111,7 +106,9 @@ fn strip_comments_and_strings(rust: bool, text: &str) -> String {
                             out.push('\n');
                             i += 1;
                         } else if bytes[i] == b'"'
-                            && bytes.get(i + 1..i + 1 + hashes).is_some_and(|s| s.iter().all(|c| *c == b'#'))
+                            && bytes
+                                .get(i + 1..i + 1 + hashes)
+                                .is_some_and(|s| s.iter().all(|c| *c == b'#'))
                         {
                             i += 1 + hashes;
                             break;
@@ -397,10 +394,7 @@ fn inspect(repo: &Repo, base: &str) -> Result<bool, String> {
 
     let mut flagged = false;
     for (old, new) in paths {
-        if ![old, new]
-            .iter()
-            .any(|p| test_path(p) || is_rust_path(p))
-        {
+        if ![old, new].iter().any(|p| test_path(p) || is_rust_path(p)) {
             continue;
         }
         let before_raw = if old.is_empty() {

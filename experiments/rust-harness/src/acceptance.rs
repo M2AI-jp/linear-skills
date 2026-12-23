@@ -80,8 +80,7 @@ fn prepare(repo: &Repo, sha: &str, tree: &Path) -> bool {
             &repo.root.to_string_lossy(),
             &tree.to_string_lossy(),
         ])
-        .0
-            == 0
+        .0 == 0
     };
     let checkout_clean = || {
         git(tree, &["checkout", "-q", "--force", "--detach", sha]).0 == 0
@@ -193,8 +192,7 @@ fn stop_old(path: &Path, mut send: impl FnMut(i32, i32) -> bool) -> io::Result<b
 fn signal_worker(pid: i32, sig: i32) -> bool {
     // Our workers (and Python workers) are session and process-group leaders.
     unsafe {
-        libc::getsid(pid) == pid
-            && (libc::killpg(pid, sig) == 0 || libc::kill(pid, sig) == 0)
+        libc::getsid(pid) == pid && (libc::killpg(pid, sig) == 0 || libc::kill(pid, sig) == 0)
     }
 }
 
