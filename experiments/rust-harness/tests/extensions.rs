@@ -325,3 +325,30 @@ fn timeout_with_surrounding_spaces_is_read_like_python() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
 }
+
+fn scan_after(path: &str, before: &str, change: impl FnOnce(&Path), expected: i32) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-qb", "main"]);
+    write(root, path, before);
+    commit(root);
+    change(root);
+    run(root, &[SCAN], expected)
+}
+
+#[test]
+fn scan_sees_assertions_removed_after_a_shell_glob() {
+    let found = scan_after(
+        "tests/check.sh",
+        "for f in out/*; do echo \"$f\"; done\nassert_eq 1 2\n",
+        |root| {
+            write(
+                root,
+                "tests/check.sh",
+                "for f in out/*; do echo \"$f\"; done\n",
+            )
+        },
+        1,
+    );
+    assert!(found.contains("アサーション削除"), "{found}");
+}

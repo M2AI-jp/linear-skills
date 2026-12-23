@@ -50,7 +50,36 @@ fn raw_string_hashes(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
 }
 
 /// Strip comments and string/char literals while preserving newlines and Rust `'a` lifetimes.
-fn strip_comments_and_strings(rust: bool, text: &str) -> String {
+fn has_block_comments(path: &str) -> bool {
+    // シェルや Python の `dir/*` をコメントの開始と読むと、以降の行を見失う。
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "rs" | "js"
+                | "mjs"
+                | "cjs"
+                | "jsx"
+                | "ts"
+                | "tsx"
+                | "java"
+                | "kt"
+                | "go"
+                | "c"
+                | "h"
+                | "cc"
+                | "cpp"
+                | "hpp"
+                | "cs"
+                | "swift"
+                | "php"
+                | "scala"
+                | "dart"
+        )
+    })
+}
+
+fn strip_comments_and_strings(rust: bool, blocks: bool, text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -73,7 +102,7 @@ fn strip_comments_and_strings(rust: bool, text: &str) -> String {
             continue;
         }
         // Block comments `/* ... */` (nested in Rust, non-nested otherwise).
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        if blocks && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             out.push(' ');
             i += 2;
             let mut depth = 1usize;
@@ -276,7 +305,7 @@ fn scan(path: &str, text: &str) -> Counts {
     if (!whole_file && !rust) || text.contains('\0') {
         return counts;
     }
-    let cleaned = strip_comments_and_strings(rust, text);
+    let cleaned = strip_comments_and_strings(rust, has_block_comments(path), text);
     // Limit production Rust files to inline test functions and test modules.
     let mut in_test = whole_file;
     let mut opened_body = whole_file;
