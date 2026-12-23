@@ -300,3 +300,14 @@ fn sigterm_during_a_linear_call_prints_nothing_like_python() {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{args:?}");
     }
 }
+
+#[test]
+fn unreadable_accept_directory_is_not_green() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("accept");
+    fs::create_dir(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0)).unwrap();
+    let out = harness(dir.path()).arg("accept").output().unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}

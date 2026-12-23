@@ -154,8 +154,16 @@ pub(crate) fn run_accept(
     mut execute: impl FnMut(&str) -> io::Result<(Option<i32>, String, String)>,
     mut emit: impl FnMut(String),
 ) -> i32 {
-    let Ok(entries) = fs::read_dir(dir) else {
+    if !dir.is_dir() {
         return 0;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            // 受入を1本も見られないまま、緑（終了コード0）にしない。
+            eprintln!("accept/ を読めない: {error}");
+            return 1;
+        }
     };
     let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     paths.sort();
