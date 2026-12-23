@@ -380,3 +380,24 @@ fn scan_does_not_treat_a_reversed_comparison_as_a_tautology() {
         0,
     );
 }
+
+#[test]
+fn scan_flags_disabled_accept_script_without_trailing_newline() {
+    let found = scan_after(
+        "accept/T-1_check",
+        "#!/bin/sh\nexit 1",
+        |root| {
+            let file = root.join("accept/T-1_check");
+            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+        },
+        1,
+    );
+    assert!(found.contains("受入スクリプトの改変"), "{found}");
+    // 中身も実行ビットも変えず、更新時刻だけが変わったファイルは指摘しない。
+    scan_after(
+        "accept/T-1_check",
+        "#!/bin/sh\nexit 1",
+        |root| write(root, "accept/T-1_check", "#!/bin/sh\nexit 1"),
+        0,
+    );
+}

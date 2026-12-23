@@ -460,8 +460,9 @@ fn inspect(repo: &Repo, base: &str) -> Result<bool, String> {
         }
         if !file_flagged
             && !old.is_empty()
+            // old のあるパスは Git の差分にだけ現れる。内容・実行ビット・名前のどれが
+            // 変わっても改変とする（内容の比較では、実行ビットの変化が分からない）。
             && (is_accept_script(old) || is_accept_script(new))
-            && (new.is_empty() || before_raw != after_raw)
         {
             flagged = true;
             println!("テスト改ざんの疑い  {path} … 受入スクリプトの改変");
