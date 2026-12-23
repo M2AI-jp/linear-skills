@@ -311,3 +311,17 @@ fn unreadable_accept_directory_is_not_green() {
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
 }
+
+#[test]
+fn timeout_with_surrounding_spaces_is_read_like_python() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = "accept/T-1_slow";
+    write(dir.path(), name, "#!/bin/sh\nsleep 3\n");
+    fs::set_permissions(dir.path().join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    let out = harness(dir.path())
+        .env("HARNESS_TIMEOUT", " 1 ")
+        .arg("accept")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}

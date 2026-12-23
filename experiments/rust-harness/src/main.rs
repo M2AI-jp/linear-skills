@@ -39,7 +39,7 @@ const OPEN: [&str; 4] = ["triage", "backlog", "unstarted", "started"];
 fn timeout() -> u64 {
     env::var("HARNESS_TIMEOUT")
         .ok()
-        .and_then(|v| v.parse().ok())
+        .and_then(|v| v.trim().parse().ok())
         .unwrap_or(240)
 }
 
