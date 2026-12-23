@@ -105,9 +105,10 @@ fn last_line(text: &str) -> String {
 }
 
 fn guide(repo: &Repo) -> String {
-    let here = env::current_exe()
-        .unwrap_or_default()
-        .with_file_name("SKILL.md");
+    let exe = env::current_exe()
+        .and_then(|p| p.canonicalize().or(Ok(p)))
+        .unwrap_or_default();
+    let here = exe.with_file_name("SKILL.md");
     let source = repo.root.join("skills/linear-workflow/SKILL.md");
     let here = if !here.is_file() && source.is_file() {
         source
@@ -148,7 +149,10 @@ fn run(mut args: Vec<String>) -> i32 {
     let flag = |name: &str| args.iter().any(|s| s == name);
     let base = args.get(1).map_or("", String::as_str);
     if scan {
-        let Some(repo) = Repo::find() else { return 0 };
+        let Some(repo) = Repo::find() else {
+            println!("テスト改ざんの検査ができなかった: Gitリポジトリではない");
+            return 1;
+        };
         let standalone = !matches!(sub, "gate" | "check" | "accept" | "status");
         let rc = tamper::check(
             &repo,
@@ -216,5 +220,9 @@ fn run(mut args: Vec<String>) -> i32 {
 }
 
 fn main() {
-    std::process::exit(run(env::args().skip(1).collect()));
+    let code = run(env::args().skip(1).collect());
+    if process::terminated() {
+        std::process::exit(128 + libc::SIGTERM);
+    }
+    std::process::exit(code);
 }

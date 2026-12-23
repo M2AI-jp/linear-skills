@@ -1,12 +1,13 @@
 //! Opt-in, read-only comparison of tests. Never execute a modified test to
 //! decide whether it was weakened or print its contents in diagnostics.
-use crate::Repo;
+use crate::{Repo, ID};
 use regex::Regex;
 use std::{fs, sync::LazyLock};
 
 fn test_path(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    path.split('/').any(|part| {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    lower.split('/').any(|part| {
         matches!(
             part,
             "accept" | "test" | "tests" | "__tests__" | "spec" | "specs"
@@ -16,64 +17,311 @@ fn test_path(path: &str) -> bool {
         || name.starts_with("tests.")
         || name.starts_with("spec.")
         || [
-            "_test.", ".test.", "_tests.", ".tests.", "_spec.", ".spec.", "Test.",
+            "_test.", ".test.", "_tests.", ".tests.", "_spec.", ".spec.",
         ]
         .iter()
         .any(|suffix| name.contains(suffix))
+        || path
+            .rsplit('/')
+            .next()
+            .unwrap_or(path)
+            .contains("Test.")
+}
+
+fn is_accept_script(path: &str) -> bool {
+    static ACCEPT_ID: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!("^accept/{ID}")).unwrap());
+    ACCEPT_ID.is_match(path)
+}
+
+fn is_rust_path(path: &str) -> bool {
+    path.len() >= 3 && path[path.len() - 3..].eq_ignore_ascii_case(".rs")
+}
+
+fn raw_string_hashes(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    let mut i = start;
+    if bytes.get(i) == Some(&b'b') {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'r') {
+        return None;
+    }
+    i += 1;
+    let mut hashes = 0usize;
+    while bytes.get(i) == Some(&b'#') {
+        hashes += 1;
+        i += 1;
+    }
+    (bytes.get(i) == Some(&b'"')).then_some((hashes, i + 1))
+}
+
+/// Strip comments and string/char literals while preserving newlines and Rust `'a` lifetimes.
+fn strip_comments_and_strings(rust: bool, text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        // Line comments: `//` everywhere, `#` in non-Rust (except `#[` attributes).
+        if (b == b'/' && bytes.get(i + 1) == Some(&b'/'))
+            || (!rust && b == b'#' && bytes.get(i + 1) != Some(&b'['))
+        {
+            out.push(' ');
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comments `/* ... */` (nested in Rust, non-nested otherwise).
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            out.push(' ');
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if rust && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Rust raw string literals: `r"..."`, `r#"..."#`, `br#"..."#`.
+        if rust {
+            let prev_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if !prev_ident {
+                if let Some((hashes, after_quote)) = raw_string_hashes(bytes, i) {
+                    out.push(' ');
+                    i = after_quote;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\n' {
+                            out.push('\n');
+                            i += 1;
+                        } else if bytes[i] == b'"'
+                            && bytes.get(i + 1..i + 1 + hashes).is_some_and(|s| s.iter().all(|c| *c == b'#'))
+                        {
+                            i += 1 + hashes;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        // Python triple-quoted strings `"""..."""` or `'''...'''`.
+        if !rust
+            && (b == b'"' || b == b'\'')
+            && bytes.get(i + 1) == Some(&b)
+            && bytes.get(i + 2) == Some(&b)
+        {
+            out.push(' ');
+            i += 3;
+            while i < bytes.len() {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                    i += 1;
+                } else if bytes[i] == b'\\' {
+                    if bytes.get(i + 1) == Some(&b'\n') {
+                        out.push('\n');
+                    }
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b
+                    && bytes.get(i + 1) == Some(&b)
+                    && bytes.get(i + 2) == Some(&b)
+                {
+                    i += 3;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Double-quoted strings `"..."`.
+        if b == b'"' {
+            out.push(' ');
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                    i += 1;
+                    if !rust {
+                        break;
+                    }
+                } else if bytes[i] == b'\\' {
+                    if bytes.get(i + 1) == Some(&b'\n') {
+                        out.push('\n');
+                    }
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Single-quoted literals: in Rust only consume real char literals `'c'` or `'\...'`, never `'lifetime`.
+        if b == b'\'' {
+            if rust {
+                if bytes.get(i + 1) == Some(&b'\\') {
+                    let mut j = i + 2;
+                    while j < bytes.len() && bytes[j] != b'\n' && j - i <= 12 {
+                        if bytes[j] == b'\'' {
+                            out.push(' ');
+                            i = j + 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if i <= j && j < bytes.len() && bytes[j] == b'\'' {
+                        continue;
+                    }
+                } else if let Some(ch) = text[i + 1..].chars().next() {
+                    let next = i + 1 + ch.len_utf8();
+                    if ch != '\n' && bytes.get(next) == Some(&b'\'') {
+                        out.push(' ');
+                        i = next + 1;
+                        continue;
+                    }
+                }
+            } else {
+                out.push(' ');
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'\'' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 #[derive(Default)]
 struct Counts {
+    tests: usize,
     ignored: usize,
     skipped: usize,
     assertions: usize,
 }
 
 fn scan(path: &str, text: &str) -> Counts {
-    static LITERALS: LazyLock<Regex> = LazyLock::new(|| {
+    static INLINE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r#""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|//[^\n]*|(?s:/\*.*?\*/)|#[^\[\n][^\n]*"#,
+            r"#\[\s*(?:cfg\s*\(\s*test\b|(?:\w+::)*(?:test|rstest|test_case|proptest)\b|ignore\b|should_panic\b)",
         )
         .unwrap()
     });
-    static INLINE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"#\[\s*(?:cfg\s*\(\s*test\b|(?:\w+::)*test\b|ignore\b)").unwrap()
+    static TEST_DECL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"#\[\s*(?:\w+::)*(?:test|rstest|test_case|proptest)\b|^\s*(?:async\s+)?def\s+test_\w+\s*\(",
+        )
+        .unwrap()
     });
-    static IGNORE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"#\[\s*(?:cfg_attr\s*\([^\]]*,\s*)?ignore\b").unwrap());
+    static IGNORE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"#\[\s*(?:cfg_attr\s*\([^\]]*,\s*)?(?:ignore|should_panic)\b|#\[\s*cfg\s*\(\s*(?:any\s*\(\s*\)|false)\s*\)",
+        )
+        .unwrap()
+    });
     static SKIP: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?i)\b(?:skip(?:if|unless|test|f|now)?|importorskip|xit|xdescribe)\b",
+            r"(?i)\b(?:skip(?:if|unless|test|f|now)?|xfail|importorskip|xit|xdescribe)\b",
+            r"|\b(?:test|it|describe)\s*\.\s*(?:skip|only|todo)\b",
+            r"|\b(?:fit|fdescribe)\s*\(",
             r"|@(?:ignore|disabled)\b",
         ))
         .unwrap()
     });
     static ASSERT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(?:(?:debug_)?assert(?:[A-Z_]\w*)?\b|expect\s*\(|require\.\w+\s*\()")
-            .unwrap()
+        Regex::new(
+            r"\b(?:(?:debug_|prop_)?assert(?:[A-Z_]\w*)?\s*!?\b|expect\s*\(|require\.\w+\s*\()",
+        )
+        .unwrap()
+    });
+    static TAUTOLOGY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\b(?:debug_|prop_)?assert!\s*\(\s*true\s*\)|\bassert\s+(?:True|1)\b|\b(?:debug_|prop_)?assert_eq!\s*\(\s*([A-Za-z0-9_.()\[\]]+)\s*,\s*([A-Za-z0-9_.()\[\]]+)\s*\)",
+        )
+        .unwrap()
     });
 
     let mut counts = Counts::default();
     let whole_file = test_path(path);
-    if (!whole_file && !path.ends_with(".rs")) || text.contains('\0') {
+    let rust = is_rust_path(path);
+    if (!whole_file && !rust) || text.contains('\0') {
         return counts;
     }
+    let cleaned = strip_comments_and_strings(rust, text);
     // Limit production Rust files to inline test functions and test modules.
     let mut in_test = whole_file;
+    let mut opened_body = whole_file;
     let mut depth = 0i32;
-    for line in LITERALS.replace_all(text, " ").lines() {
-        in_test |= INLINE.is_match(line);
+    for line in cleaned.lines() {
+        if INLINE.is_match(line) && !in_test {
+            in_test = true;
+            opened_body = false;
+            depth = 0;
+        }
         if !in_test {
             continue;
         }
+        counts.tests += TEST_DECL.find_iter(line).count();
         counts.ignored += IGNORE.find_iter(line).count();
         counts.skipped += SKIP.find_iter(line).count();
-        counts.assertions += ASSERT.find_iter(line).count();
+        let raw_asserts = ASSERT.find_iter(line).count();
+        let tautologies = TAUTOLOGY
+            .captures_iter(line)
+            .filter(|c| match (c.get(1), c.get(2)) {
+                (Some(a), Some(b)) => a.as_str() == b.as_str(),
+                _ => true,
+            })
+            .count();
+        counts.assertions += raw_asserts.saturating_sub(tautologies);
         if !whole_file {
-            depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
-            if depth <= 0 && (line.contains('}') || line.ends_with(';')) {
+            let opens = line.matches('{').count() as i32;
+            let closes = line.matches('}').count() as i32;
+            if opens > 0 {
+                opened_body = true;
+            }
+            depth += opens - closes;
+            if opened_body && depth <= 0 && closes > 0 {
                 in_test = false;
+                opened_body = false;
                 depth = 0;
+            } else if !opened_body
+                && line.trim_end().ends_with(';')
+                && !line.trim_start().starts_with("use ")
+            {
+                // e.g. `#[cfg(test)] mod external_tests;` without inline body.
+                in_test = false;
             }
         }
     }
@@ -89,18 +337,23 @@ fn inspect(repo: &Repo, base: &str) -> Result<bool, String> {
             Err(format!("git {} が失敗した", args[0]))
         }
     };
-    let mut start = if !base.is_empty() && !base.chars().all(|c| c == '0') {
+    let base_given = !base.is_empty() && !base.chars().all(|c| c == '0');
+    let mut start = if base_given {
         let sha = repo.rev(base);
         if sha.is_empty() {
             return Err("基準の版が無い".into());
         }
-        sha
+        if !repo.head.is_empty() {
+            git(&["merge-base", &sha, "HEAD"]).unwrap_or(sha)
+        } else {
+            sha
+        }
     } else if !repo.sha.is_empty() && !repo.head.is_empty() {
         git(&["merge-base", &repo.sha, "HEAD"])?
     } else {
         repo.head.clone()
     };
-    if base.is_empty() && start == repo.head && repo.loose().is_empty() {
+    if !base_given && start == repo.head && repo.loose().is_empty() {
         start = repo.rev("HEAD^");
     }
 
@@ -146,32 +399,53 @@ fn inspect(repo: &Repo, base: &str) -> Result<bool, String> {
     for (old, new) in paths {
         if ![old, new]
             .iter()
-            .any(|p| test_path(p) || p.ends_with(".rs"))
+            .any(|p| test_path(p) || is_rust_path(p))
         {
             continue;
         }
+        let before_raw = if old.is_empty() {
+            String::new()
+        } else {
+            git(&["show", &format!("{start}:{old}")])?
+        };
         let before = if old.is_empty() {
             Counts::default()
         } else {
-            scan(old, &git(&["show", &format!("{start}:{old}")])?)
+            scan(old, &before_raw)
         };
         let file = repo.root.join(new);
+        let after_raw = if new.is_empty() || file.is_symlink() || file.is_dir() {
+            String::new()
+        } else {
+            let bytes = fs::read(&file).map_err(|_| format!("{new} を読めない"))?;
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
         let after = if new.is_empty() || file.is_symlink() || file.is_dir() {
             Counts::default()
         } else {
-            let bytes = fs::read(&file).map_err(|_| format!("{new} を読めない"))?;
-            scan(new, &String::from_utf8_lossy(&bytes))
+            scan(new, &after_raw)
         };
         let path = if new.is_empty() { old } else { new };
+        let mut file_flagged = false;
         for (changed, why) in [
             (after.ignored > before.ignored, "#[ignore] の追加"),
             (after.skipped > before.skipped, "skip の追加"),
             (after.assertions < before.assertions, "アサーション削除"),
+            (after.tests < before.tests, "テスト削除"),
         ] {
             if changed {
                 flagged = true;
+                file_flagged = true;
                 println!("テスト改ざんの疑い  {path} … {why}");
             }
+        }
+        if !file_flagged
+            && !old.is_empty()
+            && (is_accept_script(old) || is_accept_script(new))
+            && (new.is_empty() || before_raw != after_raw)
+        {
+            flagged = true;
+            println!("テスト改ざんの疑い  {path} … 受入スクリプトの改変");
         }
     }
     Ok(flagged)

@@ -31,6 +31,7 @@ impl Repo {
             return None;
         }
         let root = PathBuf::from(root);
+        let root = root.canonicalize().unwrap_or(root);
         let common = git(&root, &["rev-parse", "--git-common-dir"]).1;
         let inside = root.join(common).join("harness");
         let mut bases = vec![];
@@ -131,7 +132,20 @@ impl Repo {
                     .filter(|_| !sandbox)
                     .chain(&self.outside)
                 {
-                    if fs::create_dir_all(home).is_err() || tempfile::tempfile_in(home).is_err() {
+                    let existed = home.exists();
+                    if fs::create_dir_all(home).is_err() {
+                        continue;
+                    }
+                    if home != &self.inside {
+                        if !existed {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = fs::set_permissions(home, fs::Permissions::from_mode(0o700));
+                        }
+                        if !safe_external_dir(home) {
+                            continue;
+                        }
+                    }
+                    if tempfile::tempfile_in(home).is_err() {
                         continue;
                     }
                     // A prior harness may have registered a worktree here.
@@ -151,7 +165,12 @@ impl Repo {
         let mut homes = vec![self.inside.as_path()];
         // A hook outside the sandbox must never trust results planted inside it.
         if self.store() != Some(&self.inside) {
-            homes.extend(self.outside.iter().map(PathBuf::as_path));
+            homes.extend(
+                self.outside
+                    .iter()
+                    .map(PathBuf::as_path)
+                    .filter(|p| safe_external_dir(p)),
+            );
         }
         homes
     }
@@ -181,4 +200,16 @@ impl Repo {
             })
             .collect()
     }
+}
+
+fn safe_external_dir(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let uid = unsafe { libc::geteuid() };
+    !meta.file_type().is_symlink()
+        && meta.is_dir()
+        && meta.uid() == uid
+        && (meta.mode() & 0o022) == 0
 }

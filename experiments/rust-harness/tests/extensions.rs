@@ -182,3 +182,85 @@ fn advancing_main_cancels_nested_groups_even_with_closed_pipes() {
     run(root, &["status"], 0);
     assert_child_gone(root);
 }
+
+#[test]
+fn scan_catches_shell_accept_gutting_lifetimes_tautologies_and_non_repo() {
+    let outside = tempfile::tempdir().unwrap();
+    let non_repo = run(outside.path(), &[SCAN], 1);
+    assert!(non_repo.contains("Gitリポジトリではない"), "{non_repo}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-qb", "main"]);
+    write(
+        root,
+        "accept/DEMO-1_shell",
+        "#!/bin/sh\ngrep -q ok app.txt\n",
+    );
+    write(
+        root,
+        "src/lib.rs",
+        concat!(
+            "#[cfg(test)]\n",
+            "use std::fmt;\n",
+            "mod tests {\n",
+            "    #[tokio::test]\n",
+            "    async fn lifetime_check<'a>() {\n",
+            "        let s: &'a str = \"#[ignore]\";\n",
+            "        let r = r#\"skip\"#;\n",
+            "        assert_eq!(s.len() + r.len(), 13);\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+    commit(root);
+    git(root, &["switch", "-qc", "work"]);
+    write(root, "accept/DEMO-1_shell", "#!/bin/sh\nexit 0\n");
+    write(
+        root,
+        "src/lib.rs",
+        concat!(
+            "#[cfg(test)]\n",
+            "use std::fmt;\n",
+            "mod tests {\n",
+            "    #[tokio::test]\n",
+            "    async fn lifetime_check<'a>() {\n",
+            "        let s: &'a str = \"#[ignore]\";\n",
+            "        let r = r#\"skip\"#;\n",
+            "        assert_eq!(s.len(), s.len());\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+    commit(root);
+    let findings = run(root, &[SCAN, "0000000000000000000000000000000000000000"], 1);
+    assert!(
+        findings.contains("accept/DEMO-1_shell … 受入スクリプトの改変"),
+        "{findings}"
+    );
+    assert!(
+        findings.contains("src/lib.rs … アサーション削除"),
+        "{findings}"
+    );
+}
+
+#[test]
+fn normal_test_exit_kills_background_daemon_with_closed_pipes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let name = "accept/T-1_daemon";
+    write(
+        root,
+        name,
+        r#"#!/bin/sh
+# 背景プロセスを残して即終了する受入
+sh -c 'echo $$ > "$PIDFILE"; exec sleep 20' >/dev/null 2>&1 &
+sleep 0.1
+exit 0
+"#,
+    );
+    fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    let out = run(root, &["accept"], 0);
+    assert!(out.contains("緑 T-1"), "{out}");
+    assert_child_gone(root);
+}
