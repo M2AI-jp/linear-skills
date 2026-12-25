@@ -7,6 +7,8 @@
 - [skills/linear-workflow/SKILL.md](skills/linear-workflow/SKILL.md): 建てる・引き直すの手順。判断が要るところ
 - `skills/linear-workflow/harness`: 導出と門。Python 3 の標準ライブラリだけで動く。モデルを呼ばず、Linearには書かない
 
+`experiments/` は実験の記録で、配布物ではない。導入先では使わない。
+
 設計と経緯は [DESIGN.md](DESIGN.md)。
 
 ## 導入
@@ -33,7 +35,7 @@ Codexのサンドボックスの中からは、`.codex` に書けない。既定
 
 頼む前に人が `harness setup` を走らせて commit しておくと、フックの登録は済んでいる。入口が無い間、フックは何も出さない。建てたセッションが止まるとき、停止のフックが外で建て終わりを判定し、整っていなければ名指しして止める（同じ理由は2回まで）。エージェントが中から Linear に届かなくても、人を待たずに建て終わる（commit をサンドボックスに許しているとき）。
 
-このリポジトリの `AGENTS.md`、`DESIGN.md`、`accept/`、`tests/` は導入先へコピーしない。
+このリポジトリの `AGENTS.md`、`DESIGN.md`、`accept/`、`tests/`、`experiments/` は導入先へコピーしない。
 
 外すときは、置いたフォルダ、`AGENTS.md` の `## 進め方`、`.claude/settings.json` と `.codex/hooks.json` にある `harness` の登録、`.github/workflows/accept.yml`、このリポジトリの置き場（`.git/harness` と、`TMPDIR`・`/tmp` の `harness-…`。`HARNESS_STORE` を指定した場合はその中の `harness-…`）を消す。
 
