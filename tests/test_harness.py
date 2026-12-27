@@ -26,14 +26,18 @@ STATES = {"backlog": "Backlog", "unstarted": "Todo", "started": "In Progress",
           "completed": "Done", "canceled": "Canceled"}
 
 
+def page(nodes, cursor=None):
+    return {"nodes": nodes, "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor}}
+
+
 def issue(ident, kind, desc="", archived=False, blocked_by=(), completed_at=None):
     """blocked_by は、待っているIssueのID→その状態の種類。並びで渡せば、どれも未着手。"""
     waits = blocked_by if isinstance(blocked_by, dict) else {b: "unstarted" for b in blocked_by}
     return {"identifier": ident, "title": "題 " + ident, "description": desc,
             "archivedAt": "2026-01-01T00:00:00Z" if archived else None, "completedAt": completed_at,
             "state": {"name": STATES[kind], "type": kind}, "projectMilestone": {"name": "予約"},
-            "inverseRelations": {"nodes": [
-                {"type": "blocks", "issue": {"identifier": b, "state": {"type": t}}} for b, t in waits.items()]}}
+            "inverseRelations": page([
+                {"type": "blocks", "issue": {"identifier": b, "state": {"type": t}}} for b, t in waits.items()])}
 
 
 class World:
@@ -49,7 +53,7 @@ class World:
         text = "# demo\n"
         if entry:
             text += ("\n## 進め方\n"
-                     "- 正本: https://linear.app/demo/project/demo-0123456789ab\n"
+                     "- Linearプロジェクト: https://linear.app/demo/project/demo-0123456789ab\n"
                      f"- Linearの叩き方: `python3 {fake} {self.fixture}`\n"
                      f"- 受入: `{HARNESS} accept`（出力は Issue ID ごとの緑・赤）\n"
                      "- モジュール: app = 予約\n"
@@ -83,7 +87,7 @@ class World:
         with open(self.fixture, "w", encoding="utf-8") as f:
             json.dump({"down": down, "issues": issues,
                        "project": {"id": "p1", "name": "デモ", "status": {"type": status, "name": status},
-                                   "projectMilestones": {"nodes": [{"name": "予約"}]}}}, f, ensure_ascii=False)
+                                   "projectMilestones": page([{"name": "予約"}])}}, f, ensure_ascii=False)
 
     def run(self, *args, hook=None, cwd=None, env=None):
         # フックは --hook を付けて、標準入力にJSONを渡す。手で走らせるときは標準入力を閉じない（読まれないこと）
@@ -235,11 +239,15 @@ class HarnessTest(unittest.TestCase):
         self.w.linear(issues, down=True)
         rc, out = self.w.run("status")
         self.assertEqual(rc, 0)
-        self.assertIn("Linear  届かない: network down", out)
+        self.assertIn("Linear  届かない: Linear コマンドが失敗した（終了コード 1）", out)
+        self.assertNotIn("network down", out)
+        self.assertIn("未確認", out)
         self.assertIn("受入  緑 1 ／ 赤 2", out)
         rc, out = self.w.run("check", hook={"hook_event_name": "Stop", "session_id": "s9"})
         self.assertEqual(rc, 0)
         self.assertNotIn("block", out)
+        self.assertNotIn("network down", out)
+        self.assertIn("未確認", out)
 
     def test_stop_gate_blocks_new_mismatch_then_breaker_lets_go(self):
         sha, issues = self.standard()

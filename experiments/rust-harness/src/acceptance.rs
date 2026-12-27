@@ -4,9 +4,9 @@ use super::*;
 use repo::git;
 use std::{
     fs::{File, TryLockError},
-    io::{BufRead, BufReader, Seek, Write},
+    io::{Seek, Write},
     os::unix::{fs::MetadataExt, io::AsFd, process::CommandExt},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     thread::sleep,
     time::Instant,
 };
@@ -14,53 +14,52 @@ use std::{
 fn parse_lines(out: &str) -> Value {
     let pattern = Regex::new(&format!(r"(?i)^(緑|赤|green|red)\s+({ID})[\s:：-]*(.*)$")).unwrap();
     let mut results = json!({});
-    let mut last = None;
     for line in out.lines() {
         if let Some(m) = pattern.captures(line) {
             let ok = &m[1] == "緑" || m[1].eq_ignore_ascii_case("green");
             let row = &mut results[&m[2]];
             if row.is_null() {
-                *row = json!({"ok":true, "text":"", "tail":[]});
+                *row = json!({"ok":true, "text":""});
             }
             row["ok"] = json!(ok && row["ok"] == true);
             if s(&row["text"]).is_empty() {
                 row["text"] = json!(m[3].trim());
-            }
-            last = Some(m.get(2).unwrap().as_str());
-        } else if let Some(id) = last {
-            let row = &mut results[id];
-            if row["ok"] == false && line.starts_with("    ") && array(&row["tail"]).len() < 15 {
-                row["tail"].as_array_mut().unwrap().push(json!(line
-                    .trim()
-                    .chars()
-                    .take(300)
-                    .collect::<String>()));
-            } else {
-                last = None;
             }
         }
     }
     results
 }
 
-pub(crate) fn acceptance_command(repo: &Repo, sha: &str) -> String {
-    for name in ["AGENTS.md", "CLAUDE.md"] {
+pub(crate) fn acceptance_command(repo: &Repo, sha: &str) -> Result<String, String> {
+    const FAILED: &str = "Git の差分を確認できない。受入は未確認";
+    let (rc, names) = repo.git(&[
+        "ls-tree",
+        "--name-only",
+        sha,
+        "--",
+        "AGENTS.md",
+        "CLAUDE.md",
+    ]);
+    if rc != 0 {
+        return Err(FAILED.into());
+    }
+    for name in names.lines() {
         let (rc, text) = repo.git(&["show", &format!("{sha}:{name}")]);
         if rc != 0 {
-            continue;
+            return Err(FAILED.into());
         }
         if let Some(entry) = parse_entry(&text) {
             let raw = s(&entry["受入"]);
-            return quoted(raw).filter(|c| !c.is_empty()).unwrap_or_else(|| {
+            return Ok(quoted(raw).filter(|c| !c.is_empty()).unwrap_or_else(|| {
                 raw.split(['（', '('])
                     .next()
                     .unwrap_or("")
                     .trim()
                     .to_owned()
-            });
+            }));
         }
     }
-    String::new()
+    Ok(String::new())
 }
 
 fn prepare(repo: &Repo, sha: &str, tree: &Path) -> bool {
@@ -92,8 +91,8 @@ fn prepare(repo: &Repo, sha: &str, tree: &Path) -> bool {
     clone_fresh() && checkout_clean()
 }
 
-fn failed(e: io::Error) -> Value {
-    json!({"error": format!("受入の実行に失敗した: {e}")})
+fn failed(_: io::Error) -> Value {
+    json!({"error": "受入の実行に失敗した"})
 }
 
 fn outcome(output: io::Result<(Option<i32>, String, String)>) -> Value {
@@ -101,37 +100,40 @@ fn outcome(output: io::Result<(Option<i32>, String, String)>) -> Value {
         Ok(result) => result,
         Err(e) => return failed(e),
     };
-    if rc.is_none() {
+    let Some(rc) = rc else {
         return json!({"error":format!("受入が {err}")});
-    }
+    };
     let results = parse_lines(&out);
-    if results == json!({}) && rc != Some(0) {
-        let last = last_line(&err);
-        let suffix = if last.is_empty() {
-            String::new()
-        } else {
-            format!("（{last}）")
-        };
-        return json!({"error":format!("受入コマンドの出力に「緑／赤 Issue ID」の行が無い{suffix}"), "absent":true});
+    let red = results
+        .as_object()
+        .unwrap()
+        .values()
+        .any(|v| v["ok"] == false);
+    if rc != 0 && !(rc == 1 && red) {
+        return json!({"error":format!("受入コマンドが失敗した（終了コード {rc}）")});
     }
     json!({"results":results})
 }
 
 pub(crate) fn accept_run(repo: &Repo, sha: &str, command: Option<&str>, tree: &Path) -> Value {
-    let command = command
-        .map(str::to_owned)
-        .unwrap_or_else(|| acceptance_command(repo, sha));
+    let command = match command {
+        Some(cmd) => cmd.to_owned(),
+        None => match acceptance_command(repo, sha) {
+            Ok(cmd) => cmd,
+            Err(error) => return json!({"error":error}),
+        },
+    };
     if command.is_empty() {
         return json!({"absent":true,"error":format!("この版（{:.7}）の入口に受入コマンドが無い",sha)});
     }
     if !prepare(repo, sha, tree) {
         return json!({"error":"受入を走らせる場所を用意できなかった"});
     }
-    outcome(sh(&command, Some(tree), 3600, None, true, true))
+    outcome(sh(&command, tree, 3600, true))
 }
 
 fn reusable(result: &Value) -> bool {
-    result["results"].is_object() || result["absent"] == true
+    result["results"].is_object() && result.get("error").is_none()
 }
 
 fn cached(repo: &Repo, sha: &str) -> Option<Value> {
@@ -174,7 +176,7 @@ fn stop_old(path: &Path, mut send: impl FnMut(i32, i32) -> bool) -> io::Result<b
             }
             if pid.is_some_and(|id| send(id, sig)) {
                 for _ in 0..150 {
-                    if !locked(&file)? {
+                    if !locked(&file)? || process::hook_remaining() == Some(Duration::ZERO) {
                         break;
                     }
                     sleep(Duration::from_millis(20));
@@ -223,7 +225,10 @@ const NO_RESULT: &str = "受入の実行が結果を残さずに終わった";
 // Pass the locked file as stdin so the lock survives exec, and use stdout
 // only to acknowledge that the PID was published before releasing the dir lock.
 fn start(sha: &str, isolated: bool, mark: File) -> io::Result<Child> {
-    let mut cmd = Command::new(env::current_exe()?);
+    let mut cmd = process::acceptance_process(env::current_exe()?);
+    if let Some(store) = env::var_os("HARNESS_STORE") {
+        cmd.env("HARNESS_STORE", store);
+    }
     cmd.args([
         "__accept_worker",
         sha,
@@ -241,8 +246,8 @@ fn start(sha: &str, isolated: bool, mark: File) -> io::Result<Child> {
         });
     }
     let mut child = cmd.spawn()?;
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line)?;
+    let end = process::deadline(Duration::from_secs(60));
+    process::wait_for_start(&mut child.stdout.take().unwrap(), end)?;
     Ok(child)
 }
 
@@ -320,7 +325,9 @@ fn observe(
                 json!({"error":NO_RESULT})
             });
         }
-        if wait.is_some_and(|limit| start.elapsed() >= limit) {
+        if wait.is_some_and(|limit| start.elapsed() >= limit)
+            || process::hook_remaining() == Some(Duration::ZERO)
+        {
             return Ok(json!({"pending":true}));
         }
         sleep(Duration::from_millis(10));
@@ -328,6 +335,8 @@ fn observe(
 }
 
 fn schedule(repo: &Repo, sha: &str, fresh: bool, wait: Option<Duration>) -> io::Result<Value> {
+    let start_time = Instant::now();
+    let remaining = || wait.map(|w| w.saturating_sub(start_time.elapsed()));
     let isolated = sha != repo.sha;
     if isolated && wait == Some(Duration::ZERO) {
         return Ok(cached(repo, sha).unwrap_or_else(|| json!({"pending":true})));
@@ -340,7 +349,20 @@ fn schedule(repo: &Repo, sha: &str, fresh: bool, wait: Option<Duration>) -> io::
     let dir = home.join("accept");
     fs::create_dir_all(&dir)?;
     let guard = File::open(&dir)?;
-    guard.lock()?;
+    loop {
+        match guard.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) => {
+                if remaining() == Some(Duration::ZERO)
+                    || process::hook_remaining() == Some(Duration::ZERO)
+                {
+                    return Ok(json!({"pending":true}));
+                }
+                sleep(Duration::from_millis(10));
+            }
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
     let running = dir.join(format!("{sha}.run"));
     if !isolated {
         if let Some(blocked) = cancel_older(&dir, &running, wait, signal_worker)? {
@@ -350,7 +372,7 @@ fn schedule(repo: &Repo, sha: &str, fresh: bool, wait: Option<Duration>) -> io::
     if let Ok(observer) = File::open(&running) {
         if locked(&observer)? {
             drop(guard);
-            return observe(observer, wait, None);
+            return observe(observer, remaining(), None);
         }
         let _ = fs::remove_file(&running);
     }
@@ -366,11 +388,11 @@ fn schedule(repo: &Repo, sha: &str, fresh: bool, wait: Option<Duration>) -> io::
         .read(true)
         .write(true)
         .open(&running)?;
-    mark.lock()?;
+    mark.try_lock().map_err(io::Error::other)?;
     let observer = File::open(&running)?;
     let child = start(sha, isolated, mark)?;
     drop(guard);
-    observe(observer, wait, Some(child))
+    observe(observer, remaining(), Some(child))
 }
 
 pub(crate) fn accept_at(repo: &Repo, sha: &str, fresh: bool, wait: Option<Duration>) -> Value {
@@ -380,6 +402,32 @@ pub(crate) fn accept_at(repo: &Repo, sha: &str, fresh: bool, wait: Option<Durati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_reports_and_error_details_are_never_cached() {
+        for (rc, text) in [
+            (1, "緑 DEMO-1 test"),
+            (2, "赤 DEMO-1 test"),
+            (3, "RAW_BODY"),
+        ] {
+            let result = outcome(Ok((Some(rc), text.into(), "KEY_FRAGMENT".into())));
+            assert_eq!(
+                result,
+                json!({"error": format!("受入コマンドが失敗した（終了コード {rc}）")})
+            );
+            assert!(!reusable(&result));
+        }
+        let red = outcome(Ok((
+            Some(1),
+            "赤 DEMO-1 test\n    RAW_BODY".into(),
+            "KEY_FRAGMENT".into(),
+        )));
+        assert_eq!(
+            red,
+            json!({"results":{"DEMO-1":{"ok":false, "text":"test"}}})
+        );
+        assert!(!reusable(&json!({"absent":true, "error":"RAW_BODY"})));
+    }
 
     #[test]
     fn denied_cancellation_does_not_start_a_second_generation() {

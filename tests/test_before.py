@@ -11,6 +11,7 @@ import re
 import subprocess
 import unittest
 from pathlib import Path
+from shlex import quote
 
 import tests.test_harness as base
 import tests.test_slow as slow
@@ -56,10 +57,11 @@ def entry(w, command):
 
 
 def acceptance(w, ident, body):
-    """受入は、走った版と自分の ID を $RUNS に書いてから、body で合否を決める。"""
+    """受入は、走った版と自分の ID を記録してから、body で合否を決める。"""
+    runs = quote(os.path.join(w.dir, "runs"))
     w.write(f"accept/{ident}_check",
             f"#!/bin/sh\n# {ident} の観測できる結果\n"
-            f'echo "$(git rev-parse HEAD) {ident}" >> "$RUNS"\n{body}\n', True)
+            f'echo "$(git rev-parse HEAD) {ident}" >> {runs}\n{body}\n', True)
 
 
 class BeforeTest(unittest.TestCase):
@@ -67,9 +69,8 @@ class BeforeTest(unittest.TestCase):
         w = self.w = base.World()
         self.addCleanup(w.close)
         self.runs = os.path.join(w.dir, "runs")
-        self.env = {"RUNS": self.runs, "OLD": ""}
         acceptance(w, "DEMO-2", "grep -qx v2 app/main.txt")      # 実装で緑になる
-        acceptance(w, "DEMO-3", 'test -f app/three.txt || test "$OLD" = yes')  # 当時の入口なら実装前も緑
+        acceptance(w, "DEMO-3", "test -f app/three.txt || test -f old-entry")  # 当時の入口なら実装前も緑
         acceptance(w, "DEMO-4", "test -f app/main.txt")          # 確定仕様。置いたときから緑で、実装の commit は無い
         acceptance(w, "DEMO-5", "exit 0")                        # いつも緑。ただし Issue はアーカイブ済み
         acceptance(w, "DEMO-6", "test -f app/six.txt")           # マージで実装して、緑になる
@@ -80,7 +81,7 @@ class BeforeTest(unittest.TestCase):
         placed = w.commit("受入を置く")
         self.before = {"DEMO-2": placed}
         w.write("app/main.txt", "v2\n")
-        entry(w, f"OLD=yes {base.HARNESS} accept")
+        entry(w, f"touch old-entry && {base.HARNESS} accept")
         self.before["DEMO-3"] = self.before["DEMO-30"] = w.commit("DEMO-2 を実装")
         entry(w, f"{base.HARNESS} accept")
         w.write("app/three.txt", "3\n")
@@ -94,7 +95,7 @@ class BeforeTest(unittest.TestCase):
         w.commit("DEMO-8 を実装")
         w.write("app/eight-notes.txt", "後始末\n")
         w.commit("DEMO-8 の後始末")
-        w.write("broken.sh", 'echo "$(git rev-parse HEAD) failed" >> "$RUNS"\nexit 1\n')
+        w.write("broken.sh", f'echo "$(git rev-parse HEAD) failed" >> {quote(self.runs)}\nexit 1\n')
         entry(w, "sh broken.sh")
         self.before["DEMO-10"] = w.commit("入口が壊れた版")
         entry(w, f"{base.HARNESS} accept")
@@ -122,7 +123,7 @@ class BeforeTest(unittest.TestCase):
         return before
 
     def status(self):
-        rc, out = self.w.run("status", env=self.env)
+        rc, out = self.w.run("status")
         self.assertEqual(rc, 0, out)
         return out
 
@@ -141,7 +142,7 @@ class BeforeTest(unittest.TestCase):
                     self.assertNotRegex(line, SHORT)
         self.assertEqual(ids, expected, out)
 
-    def test_each_version_runs_once_and_names_survive_a_new_main(self):
+    def test_only_failed_versions_are_retried_and_names_survive_a_new_main(self):
         w = self.w
         expected = {"DEMO-3", "DEMO-7", "DEMO-30"}
         # 作業中の枝にしか無い ID は main の着手には数えない。
@@ -150,11 +151,14 @@ class BeforeTest(unittest.TestCase):
         w.commit("DEMO-4 を試す")
         first = self.status()
         runs = Path(self.runs).read_text().splitlines()
+        failed = f"{self.before['DEMO-10']} failed"
         with self.subTest(call=1):
             self.check_names(first, expected)
+            self.assertRegex(first, r"実装前.*未確認")
+            self.assertEqual(runs.count(failed), 1)
         with self.subTest(call=2):
             self.check_names(self.status(), expected)
-            self.assertEqual(Path(self.runs).read_text().splitlines(), runs)
+            self.assertEqual(Path(self.runs).read_text().splitlines(), runs + [failed])
         w.git("checkout", "-q", "main")
         w.write("app/notes.txt", "追記\n")
         new = w.commit("説明を足す")
@@ -167,7 +171,9 @@ class BeforeTest(unittest.TestCase):
                     probe = {"DEMO-9": "DEMO-2", "DEMO-10": "failed"}.get(ident, ident)
                     self.assertIn(f"{version} {probe}", runs)
         all_runs = Path(self.runs).read_text().splitlines()
-        self.assertEqual(len(all_runs), len(set(all_runs)), "同じ版の同じ受入を再実行した")
+        self.assertEqual(all_runs.count(failed), 3)
+        finished = [line for line in all_runs if line != failed]
+        self.assertEqual(len(finished), len(set(finished)), "結果が出た版の同じ受入を再実行した")
         self.assertIn(f"{new} DEMO-3", all_runs)
 
     def test_cached_results_follow_current_linear_state(self):
@@ -208,14 +214,15 @@ class HookTest(unittest.TestCase):
         self.runs = os.path.join(w.dir, "runs")
         self.release = os.path.join(w.dir, "release")
         self.addCleanup(lambda: open(self.release, "a").close())
-        self.env = {"HARNESS_TIMEOUT": "2", "RUNS": self.runs, "RELEASE": self.release}
+        self.env = {"HARNESS_TIMEOUT": "2"}
         entry(w, f"HARNESS_TIMEOUT=60 {base.HARNESS} accept")
         # DEMO-1 は、走り始めたことを書いてから、人が解放するまで終わらない（確定仕様）
         w.write("accept/DEMO-1_check",
                 "#!/bin/sh\n# DEMO-1 の観測できる結果\n"
-                'echo "$(git rev-parse HEAD) start" >> "$RUNS"\n'
-                'while [ ! -f "$RELEASE" ]; do sleep 0.1; done\n'
-                'echo "$(git rev-parse HEAD) finish" >> "$RUNS"\n', True)
+                f"release={quote(self.release)}\nversion=$(git rev-parse HEAD)\n"
+                f'echo "$version start" >> {quote(self.runs)}\n'
+                'while [ ! -f "$release" ] && [ ! -f "$release-$version" ]; do sleep 0.1; done\n'
+                f'echo "$version finish" >> {quote(self.runs)}\n', True)
         acceptance(w, "DEMO-3", "exit 0")
         self.placed = w.commit("受入を置く")
         w.write("app/three.txt", "3\n")
@@ -251,7 +258,7 @@ class HookTest(unittest.TestCase):
         try:
             runs = Path(self.runs)
             self.until(lambda: runs.exists() and f"{self.placed} start" in runs.read_text(), 10)
-            self.env["RELEASE"] = self.w.fixture  # status が走らせる main はすぐ終わる
+            Path(f"{self.release}-{self.head}").touch()  # status が走らせる main はすぐ終わる
             out = self.context()
         finally:
             Path(self.release).touch()

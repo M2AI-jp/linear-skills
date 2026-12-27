@@ -98,7 +98,7 @@ class CodexEngineTest(unittest.TestCase):
         self.assertEqual(rc, 0, out[-800:])
         self.assertEqual(len(self.requests), 2, out[-800:])
         first, second = (json.dumps(json.loads(body), ensure_ascii=False) for body in self.requests)
-        for needle in ("現在地（導出", "受入  緑 1 ／ 赤 0 ／ 未実装 2", "前線  DEMO-2", "linear-workflow: ", "## 進め方"):
+        for needle in ("現在地（基準", "受入  緑 1 ／ 赤 0 ／ 未実装 2", "前線  DEMO-2", "linear-workflow: ", "## 進め方"):
             self.assertIn(needle, first)
         self.assertNotIn("止める前に", first)
         self.assertIn("止める前に、このセッションで生じた食い違いを直す", second)

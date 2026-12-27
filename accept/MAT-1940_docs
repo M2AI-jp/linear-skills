@@ -1,5 +1,5 @@
 #!/bin/sh
-# スキルは、In Progress にブランチか commit が要るのは自動の受入を持つIssueだと言い、見直しを任せるサブエージェントは建てたセッションのものではないと言う。README は、外すときに消す置き場、要る Python の版、LINEAR_API_KEY で叩くコマンドの例を言い、現在地の出力例に直し方の行がある
+# スキルは、In Progress にブランチか commit が要るのは自動の受入を持つIssueだと言い、見直しを任せるサブエージェントは建てたセッションのものではないと言う。README は、外すときに消す置き場、要る Python の版、鍵を引数に含めない読み取り専用コマンドの例を言い、現在地の出力例に直し方の行がある
 python3 - <<'PY'
 from pathlib import Path
 import re
@@ -15,8 +15,10 @@ need(re.search(r"建てたセッションのサブエージェントは[^。\n]*
 remove = next((line for line in readme.splitlines() if "外すときは" in line), "")
 need(all(word in remove for word in (".git/harness", "harness-", "TMPDIR", "/tmp")), "外し方に .git 内外の置き場が無い")
 blocks = re.findall(r"```[^\n]*\n(.*?)```", readme, re.S)
-need(any(all(word in block for word in ("api.linear.app/graphql", "LINEAR_API_KEY", "Authorization", "--data-binary", "@-")) for block in blocks), "API の例が、鍵を認証に使って標準入力の JSON を送るコマンドになっていない")
-position = next((block for block in blocks if "現在地（導出" in block), "")
+need(any("| ./linear-api" in block and '"query"' in block for block in blocks), "標準入力で読み取り文を渡す例が無い")
+need(all("Authorization" not in block and "API_KEY" not in block for block in blocks), "認証値を引数に展開しない")
+need(all(word in readme for word in ("codex-linear-api-readonly", "--check", "--harness", "LINEAR_READ_ONLY_API_KEY")), "読み取り専用の設定が無い")
+position = next((block for block in blocks if "現在地（基準" in block), "")
 need("の「引き直す」" in position, "直し方の場所が現在地の出力例の中に無い")
 for diagnostic, remedy in (
     ("Done なのに受入が落ちている", "コードを直すか、Issueを開き直す"),

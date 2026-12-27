@@ -1,6 +1,6 @@
 use super::*;
 use std::cell::OnceCell;
-use std::process::Command;
+use std::os::unix::fs::DirBuilderExt;
 
 pub(crate) struct Repo {
     pub root: PathBuf,
@@ -13,9 +13,17 @@ pub(crate) struct Repo {
 }
 
 pub(crate) fn git(cwd: &Path, args: &[&str]) -> (i32, String) {
-    let Ok(out) = Command::new("git").args(args).current_dir(cwd).output() else {
+    let mut cmd = process::clean_command("git");
+    let Ok(out) = process::capture(
+        cmd.args(args)
+            .current_dir(cwd)
+            .env("GIT_TERMINAL_PROMPT", "0"),
+    ) else {
         return (1, String::new());
     };
+    if !out.status.success() {
+        return (out.status.code().unwrap_or(1), String::new());
+    }
     let text = String::from_utf8_lossy(&out.stdout);
     if args.contains(&"-z") {
         return (out.status.code().unwrap_or(1), text.into_owned());
@@ -32,7 +40,10 @@ impl Repo {
         }
         let root = PathBuf::from(root);
         let root = root.canonicalize().unwrap_or(root);
-        let common = git(&root, &["rev-parse", "--git-common-dir"]).1;
+        let (rc, common) = git(&root, &["rev-parse", "--git-common-dir"]);
+        if rc != 0 || common.is_empty() {
+            return None;
+        }
         let inside = root.join(common).join("harness");
         let mut bases = vec![];
         if let Some(named) = env::var_os("HARNESS_STORE").filter(|v| !v.is_empty()) {
@@ -98,19 +109,23 @@ impl Repo {
             "rev-parse",
             "--verify",
             "-q",
+            "--end-of-options",
             &format!("{reference}^{{commit}}"),
         ])
         .1
     }
 
-    pub fn loose(&self) -> Vec<String> {
-        let (_, records) = self.git(&[
+    pub fn loose(&self) -> Result<Vec<String>, ()> {
+        let (rc, records) = self.git(&[
             "status",
             "--porcelain",
             "-z",
             "--untracked-files=all",
             "--no-renames",
         ]);
+        if rc != 0 {
+            return Err(());
+        }
         let mut paths: Vec<_> = records
             .split('\0')
             .filter_map(|r| r.get(3..))
@@ -119,7 +134,7 @@ impl Repo {
             .collect();
         paths.sort();
         paths.dedup();
-        paths
+        Ok(paths)
     }
 
     pub fn store(&self) -> Option<&Path> {
@@ -132,18 +147,16 @@ impl Repo {
                     .filter(|_| !sandbox)
                     .chain(&self.outside)
                 {
-                    let existed = home.exists();
-                    if fs::create_dir_all(home).is_err() {
+                    if fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(home)
+                        .is_err()
+                    {
                         continue;
                     }
-                    if home != &self.inside {
-                        if !existed {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = fs::set_permissions(home, fs::Permissions::from_mode(0o700));
-                        }
-                        if !safe_external_dir(home) {
-                            continue;
-                        }
+                    if home != &self.inside && !safe_external_dir(home) {
+                        continue;
                     }
                     if tempfile::tempfile_in(home).is_err() {
                         continue;

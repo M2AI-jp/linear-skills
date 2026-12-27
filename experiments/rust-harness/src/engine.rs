@@ -3,12 +3,19 @@ use crate::*;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt::Write,
-    process::Command,
     sync::LazyLock,
     time::Instant,
 };
 
 type Problems = Vec<(String, String)>;
+
+pub(crate) const COMPARISON_FAILED: &str = "比較する版を取得できない。受入は未確認";
+const DIFF_FAILED: &str = "Git の差分を確認できない。受入は未確認";
+
+fn git_result(repo: &Repo, args: &[&str]) -> Result<String, ()> {
+    let (rc, result) = repo.git(args);
+    (rc == 0).then_some(result).ok_or(())
+}
 
 static ISSUE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"(?:^|[^A-Z0-9])({ID})")).unwrap());
@@ -42,16 +49,17 @@ fn short(sha: &str) -> &str {
 }
 
 // main の外にある仕事の説明と、どこかに仕事があるか。
-fn work(repo: &Repo, refs: &str, id: &str) -> (String, bool) {
+fn work(repo: &Repo, refs: &str, id: &str) -> Result<(String, bool), ()> {
     let word = Regex::new(&format!("(?i)(^|[^a-z0-9]){}([^0-9]|$)", regex::escape(id))).unwrap();
     let mut named = false;
     for branch in refs.split_whitespace().filter(|name| word.is_match(name)) {
         named = true;
-        let ahead = repo
-            .git(&["rev-list", "--count", &format!("{}..{branch}", repo.main)])
-            .1;
+        let ahead = git_result(
+            repo,
+            &["rev-list", "--count", &format!("{}..{branch}", repo.main)],
+        )?;
         if !ahead.is_empty() && ahead != "0" {
-            return (format!("ブランチ {branch}（main より {ahead} 先）"), true);
+            return Ok((format!("ブランチ {branch}（main より {ahead} 先）"), true));
         }
     }
     let pattern = format!("--grep={id}([^0-9]|$)");
@@ -61,12 +69,12 @@ fn work(repo: &Repo, refs: &str, id: &str) -> (String, bool) {
             args.extend(["--not", repo.main.as_str()]);
         }
         args.extend(["-i", "-E", &pattern, "--max-count=1"]);
-        !repo.git(&args).1.is_empty()
+        git_result(repo, &args).map(|s| !s.is_empty())
     };
-    if has_commit(true) {
-        return ("main に入っていない commit".into(), true);
+    if has_commit(true)? {
+        return Ok(("main に入っていない commit".into(), true));
     }
-    (String::new(), named || has_commit(false))
+    Ok((String::new(), named || has_commit(false)?))
 }
 
 // git はファイル名をバイト列で返す。改行・不正な UTF-8 も区別して Python の repr と同じ形で表示する。
@@ -132,23 +140,29 @@ fn normalize(folder: &str) -> String {
     format!("{prefix}{}", parts.join("/"))
 }
 
-fn scope_problems(repo: &Repo, table: &Value, issues: &[Value], problems: &mut Problems) {
+fn scope_problems(
+    repo: &Repo,
+    table: &Value,
+    issues: &[Value],
+    problems: &mut Problems,
+) -> Result<(), ()> {
     let owners: HashMap<String, &str> = entries(table)
         .map(|(name, folder)| (normalize(s(folder)), name))
         .filter(|(folder, _)| !folder.is_empty())
         .collect();
     if repo.sha.is_empty() || owners.len() < 2 {
-        return;
+        return Ok(());
     }
-    let refs = repo
-        .git(&[
+    let refs = git_result(
+        repo,
+        &[
             "for-each-ref",
             &format!("--no-merged={}", repo.sha),
             "--format=%(objectname) %(refname)",
             "refs/heads",
             "refs/remotes",
-        ])
-        .1;
+        ],
+    )?;
     let known: HashMap<_, _> = issues
         .iter()
         .map(|i| (s(&i["id"]), s(&i["milestone"])))
@@ -179,22 +193,17 @@ fn scope_problems(repo: &Repo, table: &Value, issues: &[Value], problems: &mut P
     }
     let mut seen = HashSet::new();
     for (tip, branch_issues) in entries(&tips) {
-        let Ok(diff) = Command::new("git")
-            .current_dir(&repo.root)
-            .args([
-                "diff",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                &format!("{}...{tip}", repo.sha),
-                "--",
-            ])
-            .output()
-        else {
-            continue;
-        };
+        let diff = process::capture(process::clean_command("git").current_dir(&repo.root).args([
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            &format!("{}...{tip}", repo.sha),
+            "--",
+        ]))
+        .map_err(|_| ())?;
         if !diff.status.success() {
-            continue;
+            return Err(());
         }
         for raw in diff.stdout.split(|b| *b == 0) {
             // パスの最長一致を取る。lib/mailbox は lib/mail に属さない。
@@ -214,6 +223,7 @@ fn scope_problems(repo: &Repo, table: &Value, issues: &[Value], problems: &mut P
             }
         }
     }
+    Ok(())
 }
 
 fn own_folder(path: &str) -> Option<&str> {
@@ -231,7 +241,7 @@ fn changed_anchor(
     repo: &Repo,
     path: &str,
     sha: &str,
-    moved: &mut HashMap<(String, String), String>,
+    moved: &mut HashMap<(String, String), Result<String, ()>>,
 ) -> Option<String> {
     let version = short(sha);
     if sha != repo.sha && repo.rev(sha).is_empty() {
@@ -249,30 +259,40 @@ fn changed_anchor(
     if sha == repo.sha {
         return None;
     }
-    let (subject, files) = if repo.git(&["diff", "--quiet", sha, &repo.sha, "--", path]).0 != 0 {
+    let rc = repo.git(&["diff", "--quiet", sha, &repo.sha, "--", path]).0;
+    if !matches!(rc, 0 | 1) {
+        return Some(DIFF_FAILED.into());
+    }
+    let (subject, files) = if rc == 1 {
         ("受入", path)
     } else {
         let folder = own_folder(path)?;
         // 同じ版・同じ置き場の補助は一度だけ比較する。
         let names = moved.entry((folder.into(), sha.into())).or_insert_with(|| {
-            repo.git(&[
-                "-c",
-                "core.quotepath=false",
-                "diff",
-                "--no-renames",
-                "--name-only",
-                sha,
-                &repo.sha,
-                "--",
-                folder,
-            ])
-            .1
-            .lines()
-            .filter(|n| shared(n, folder))
-            .take(3)
-            .collect::<Vec<_>>()
-            .join("、")
+            let changed = git_result(
+                repo,
+                &[
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                    "--no-renames",
+                    "--name-only",
+                    sha,
+                    &repo.sha,
+                    "--",
+                    folder,
+                ],
+            )?;
+            Ok(changed
+                .lines()
+                .filter(|n| shared(n, folder))
+                .take(3)
+                .collect::<Vec<_>>()
+                .join("、"))
         });
+        let Ok(names) = names else {
+            return Some(DIFF_FAILED.into());
+        };
         if names.is_empty() {
             return None;
         }
@@ -281,9 +301,13 @@ fn changed_anchor(
     Some(format!("{subject}が、Issueに書いた版（{version}）から変わった: {files}。見直しで直した・基準を人が変えたのなら、所在を新しい commit に書き直して理由をコメントに残す。そうでなければ戻す"))
 }
 
-fn tree_changes(repo: &Repo, issues: &[Value], problems: &mut Problems) {
+fn tree_changes(repo: &Repo, issues: &[Value], problems: &mut Problems) -> Result<(), ()> {
     if repo.head.is_empty() || repo.sha.is_empty() {
-        return;
+        return Ok(());
+    }
+    let base = git_result(repo, &["merge-base", "HEAD", &repo.sha])?;
+    if base.is_empty() {
+        return Err(());
     }
     let anchors: Vec<_> = issues
         .iter()
@@ -294,11 +318,7 @@ fn tree_changes(repo: &Repo, issues: &[Value], problems: &mut Problems) {
         })
         .collect();
     if anchors.is_empty() {
-        return;
-    }
-    let base = repo.git(&["merge-base", "HEAD", &repo.sha]).1;
-    if base.is_empty() {
-        return;
+        return Ok(());
     }
     let folders: BTreeSet<_> = anchors.iter().filter_map(|(_, p)| own_folder(p)).collect();
     let paths: BTreeSet<_> = anchors
@@ -316,7 +336,7 @@ fn tree_changes(repo: &Repo, issues: &[Value], problems: &mut Problems) {
         "--",
     ];
     args.extend(paths);
-    let changed = repo.git(&args).1;
+    let changed = git_result(repo, &args)?;
     for line in changed.lines() {
         let Some((status, name)) = line.split_once('\t') else {
             continue;
@@ -338,6 +358,7 @@ fn tree_changes(repo: &Repo, issues: &[Value], problems: &mut Problems) {
             problems.push((format!("tree:{name}"),format!("受入と同じ置き場の補助が、このブランチ／作業ツリーで変わっている: {name}。受入は、実装した文脈では変えない")));
         }
     }
+    Ok(())
 }
 
 // 開始時にまだ結果が無かった版にも、現在地と同じ条件を適用する。
@@ -403,15 +424,22 @@ fn dirty(paths: &[&str], limit: usize) -> String {
     format!("commit されていない変更が {count} 件ある（{listed}{more}）。commit するか、捨てる（Issueの仕事なら、メッセージに Issue ID を入れる）")
 }
 
-fn check_issues(repo: &Repo, issues: &mut [Value], results: &Value, problems: &mut Problems) {
+fn check_issues(
+    repo: &Repo,
+    issues: &mut [Value],
+    results: &Value,
+    problems: &mut Problems,
+) -> Result<(), ()> {
     let refs = if issues.iter().any(open) {
-        repo.git(&[
-            "for-each-ref",
-            "--format=%(refname:short)",
-            "refs/heads",
-            "refs/remotes",
-        ])
-        .1
+        git_result(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname:short)",
+                "refs/heads",
+                "refs/remotes",
+            ],
+        )?
     } else {
         String::new()
     };
@@ -480,7 +508,7 @@ fn check_issues(repo: &Repo, issues: &mut [Value], results: &Value, problems: &m
         }
         let automatic = kind == "自動";
         if open(i) {
-            let (place, anywhere) = work(repo, &refs, id);
+            let (place, anywhere) = work(repo, &refs, id)?;
             if t == "started" && automatic && !anywhere {
                 issue_problem("nostart", format!("{state} だが、ブランチも commit も無い（ブランチ名か commit に Issue ID を入れる）"));
             } else if t != "started" && !place.is_empty() {
@@ -506,6 +534,7 @@ fn check_issues(repo: &Repo, issues: &mut [Value], results: &Value, problems: &m
             format!("{id} 受入の出力にあるが、このProjectにIssueが無い"),
         ));
     }
+    Ok(())
 }
 
 fn modules(repo: &Repo, entry: &Value, project: &Value, problems: &mut Problems) -> Value {
@@ -567,17 +596,23 @@ pub(crate) fn derive(repo: &Repo, entry: &Value, fresh: bool, wait: Option<Durat
     if !extra.is_empty() {
         problems.push(("entry".into(),format!("入口の「進め方」に、5項目以外の行がある: {extra}。入口には、次のセッションでも成り立つことだけを書く")));
     }
-    check_issues(repo, &mut issues, &d["results"], &mut problems);
-    let loose = repo.loose();
+    let issue_check = check_issues(repo, &mut issues, &d["results"], &mut problems);
+    let paths = repo.loose();
+    let loose = paths.as_ref().map(Vec::as_slice).unwrap_or_default();
     if !loose.is_empty() {
-        let paths = loose.iter().map(String::as_str).collect::<Vec<_>>();
-        problems.push(("dirty".into(), dirty(&paths, 3)));
+        let listed = loose.iter().map(String::as_str).collect::<Vec<_>>();
+        problems.push(("dirty".into(), dirty(&listed, 3)));
     }
-    tree_changes(repo, &issues, &mut problems);
+    let diff = tree_changes(repo, &issues, &mut problems);
     let table = modules(repo, entry, &project, &mut problems);
-    scope_problems(repo, &table, &issues, &mut problems);
-    if let Some(msg) = project_problem(s(&project["status"]), &issues, &d["results"]) {
-        problems.push(("project".into(), msg.into()));
+    let scope = scope_problems(repo, &table, &issues, &mut problems);
+    if issue_check.is_err() || diff.is_err() || paths.is_err() || scope.is_err() {
+        problems.push(("diff".into(), DIFF_FAILED.into()));
+    }
+    if project["status"] == "completed" || problems.is_empty() {
+        if let Some(msg) = project_problem(s(&project["status"]), &issues, &d["results"]) {
+            problems.push(("project".into(), msg.into()));
+        }
     }
 
     let mut backlog = 0;
@@ -621,6 +656,10 @@ fn green_before(repo: &Repo, d: &mut Value, deadline: Option<Instant>) {
         &repo.sha,
     ]);
     if rc != 0 {
+        d["problems"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["diff", DIFF_FAILED]));
         return;
     }
     let mut fields = log.split('\0');
@@ -646,7 +685,7 @@ fn green_before(repo: &Repo, d: &mut Value, deadline: Option<Instant>) {
     for (sha, ids) in entries(&versions) {
         let wait = deadline.map(|until| until.saturating_duration_since(Instant::now()));
         let acc = accept_at(repo, sha, false, wait);
-        if acc["pending"] == true {
+        if acc["pending"] == true || acc["error"].is_string() && acc["absent"] != true {
             pending += 1;
             continue;
         }
@@ -672,7 +711,7 @@ pub(crate) fn render(repo: &Repo, entry: &Value, d: &Value) -> String {
     } else {
         &repo.main
     };
-    let mut out = vec![format!("現在地（導出 {main}@{}）", short(&repo.sha))];
+    let mut out = vec![format!("現在地（基準 {main}@{}）", short(&repo.sha))];
     if !repo.head.is_empty() && repo.head != repo.sha {
         let name = repo.git(&["rev-parse", "--abbrev-ref", "HEAD"]).1;
         let ahead = repo
@@ -717,9 +756,7 @@ pub(crate) fn render(repo: &Repo, entry: &Value, d: &Value) -> String {
         out.push(counts);
     }
     if let Some(error) = d["linear"].as_str() {
-        out.push(
-            linear_hint(format!("Linear  届かない: {error}")) + "（Linearの状態は確かめていない）",
-        );
+        out.push(linear_hint(format!("Linear  届かない: {error}（未確認）")));
     } else {
         let mut front: Vec<_> = array(&d["front"]).iter().collect();
         front.sort_by_key(|i| i["type"] != "started");
@@ -767,7 +804,7 @@ pub(crate) fn render(repo: &Repo, entry: &Value, d: &Value) -> String {
                     .map(|p| format!("  {}", s(&p[1]))),
             );
             out.push(format!("  直し方は {} の「引き直す」", guide(repo)));
-        } else if pending == 0 {
+        } else if pending == 0 && results.is_object() {
             out.push("食い違い  なし".into());
         }
     }
@@ -803,9 +840,9 @@ fn baseline(repo: &Repo, d: &Value) -> Value {
 }
 
 // セッション開始時に結果がまだ無かった場合、当時の版と当時の Issue で既存の食い違いを補う。
-fn absorb_results(repo: &Repo, path: &Path, state: &mut Value) {
+fn absorb_results(repo: &Repo, path: &Path, state: &mut Value) -> io::Result<()> {
     if state["building"] == true || state["accept_unknown"] != true {
-        return;
+        return Ok(());
     }
     let name = format!("{}.json", s(&state["accept_sha"]));
     let Some(cached) = repo
@@ -814,7 +851,7 @@ fn absorb_results(repo: &Repo, path: &Path, state: &mut Value) {
         .map(|p| load(&p.join("accept").join(&name)))
         .find(|hit| hit["results"].is_object())
     else {
-        return;
+        return Ok(());
     };
     let issues = array(&state["accept_start"]);
     let results = &cached["results"];
@@ -834,7 +871,7 @@ fn absorb_results(repo: &Repo, path: &Path, state: &mut Value) {
     }
     state["keys"] = json!(keys);
     state["accept_unknown"] = json!(false);
-    let _ = save(path, state);
+    save(path, state)
 }
 
 fn self_reviews(repo: &Repo, d: &mut Value, state: &Value) {
@@ -874,20 +911,30 @@ fn self_reviews(repo: &Repo, d: &mut Value, state: &Value) {
 }
 
 fn hook_wait(hook: &Value) -> Option<Duration> {
-    (!s(&hook["hook_event_name"]).is_empty()).then(|| Duration::from_secs(timeout()))
+    (!s(&hook["hook_event_name"]).is_empty()).then(|| {
+        let desired = Duration::from_secs(timeout());
+        process::hook_remaining().unwrap_or(desired).min(desired)
+    })
 }
 
 pub(crate) fn cmd_status(repo: &Repo, entry: &Value, hook: &Value, fresh: bool) -> i32 {
     let wait = hook_wait(hook);
-    let deadline = wait.map(|w| Instant::now() + w);
+    let deadline = wait.map(process::deadline);
     let mut d = derive(repo, entry, fresh, wait);
+    let before = array(&d["problems"]).len();
     green_before(repo, &mut d, deadline);
-    let text = render(repo, entry, &d);
+    if d["project"]["status"] != "completed"
+        && (array(&d["problems"]).len() != before || d["before_pending"].as_u64().unwrap_or(0) > 0)
+    {
+        d["problems"].as_array_mut().unwrap().retain(|p| p[0] != "project");
+    }
+    let mut text = render(repo, entry, &d);
     if let Some(path) = session_file(repo, hook).filter(|_| d["linear"].is_null()) {
-        if path.exists() {
-            absorb_results(repo, &path, &mut load(&path));
-        } else {
-            let _ = save(&path, &baseline(repo, &d));
+        let updated = session_lock(&path).and_then(|_guard| {
+            if path.exists() {
+                return absorb_results(repo, &path, &mut load(&path));
+            }
+            save(&path, &baseline(repo, &d))?;
             if let Ok(folder) = fs::read_dir(path.parent().unwrap()) {
                 for file in folder.flatten() {
                     let age = file
@@ -900,6 +947,11 @@ pub(crate) fn cmd_status(repo: &Repo, entry: &Value, hook: &Value, fresh: bool) 
                     }
                 }
             }
+            Ok(())
+        });
+        if updated.is_err() {
+            text.push('\n');
+            text.push_str(SESSION_FAILED);
         }
     }
     if wait.is_some() {
@@ -946,11 +998,14 @@ pub(crate) fn cmd_check(repo: &Repo, entry: &Value, hook: &Value) -> i32 {
     if let Some(error) = d["linear"].as_str() {
         if as_hook {
             let msg = linear_hint(format!(
-                "harness: Linearに届かないので、状態を確かめずに通した（{error}）"
+                "harness: Linearに届かないので、状態を確かめずに通した（{error}）（未確認）"
             ));
             println!("{}", py_json(&json!({"systemMessage":msg})));
         } else {
-            println!("{}", linear_hint(format!("Linearに届かない: {error}")));
+            println!(
+                "{}",
+                linear_hint(format!("Linearに届かない: {error}（未確認）"))
+            );
         }
         return 0;
     }
@@ -959,13 +1014,20 @@ pub(crate) fn cmd_check(repo: &Repo, entry: &Value, hook: &Value) -> i32 {
         return 0;
     }
     let mut state = Value::Null;
+    let Ok(_guard) = path.as_deref().map(session_lock).transpose() else {
+        return session_error();
+    };
     if let Some(path) = &path {
         state = load(path);
         if !state.is_object() {
-            let _ = save(path, &baseline(repo, &d));
+            if save(path, &baseline(repo, &d)).is_err() {
+                return session_error();
+            }
             return 0;
         }
-        absorb_results(repo, path, &mut state);
+        if absorb_results(repo, path, &mut state).is_err() {
+            return session_error();
+        }
         self_reviews(repo, &mut d, &state);
     }
     let building = state["building"] == true;
@@ -975,7 +1037,9 @@ pub(crate) fn cmd_check(repo: &Repo, entry: &Value, hook: &Value) -> i32 {
             state["building"] = json!(false);
             state["keys"] = json!(keys(&d));
             state["blocks"] = json!({});
-            let _ = save(path.as_ref().unwrap(), &state);
+            if save(path.as_ref().unwrap(), &state).is_err() {
+                return session_error();
+            }
             return 0;
         }
         faults
@@ -986,6 +1050,13 @@ pub(crate) fn cmd_check(repo: &Repo, entry: &Value, hook: &Value) -> i32 {
         new_problems(&d, &state)
     };
     if new.is_empty() {
+        if !d["results"].is_object() {
+            if as_hook {
+                println!("{}", py_json(&json!({"systemMessage": "受入は未確認"})));
+            } else {
+                println!("受入は未確認");
+            }
+        }
         return 0;
     }
     let lines = new
@@ -1005,7 +1076,9 @@ pub(crate) fn cmd_check(repo: &Repo, entry: &Value, hook: &Value) -> i32 {
             return 0;
         }
         state["blocks"][&hash] = json!(count + 1);
-        let _ = save(&path, &state);
+        if save(&path, &state).is_err() {
+            return session_error();
+        }
     }
     let intro = if building {
         "まだ整っていない。建て終わりの判定で名指しされたものを直す。"
@@ -1027,21 +1100,12 @@ pub(crate) fn cmd_check(repo: &Repo, entry: &Value, hook: &Value) -> i32 {
 // コマンド自体が書き換えられても、基準のコマンドでこの版を走らせる。
 // 結果を通常の受入キャッシュに混ぜないため一時クローンを使う。
 fn gate_run(repo: &Repo, start: &str) -> Result<Value, String> {
-    let command = acceptance_command(repo, start);
-    let current = acceptance_command(repo, &repo.head);
+    let command = acceptance_command(repo, start)?;
+    let current = acceptance_command(repo, &repo.head)?;
     if command == current {
         return Ok(accept_at(repo, &repo.head, true, None));
     }
-    let display_command = |cmd: String| {
-        if cmd.is_empty() {
-            "（無し）".to_owned()
-        } else {
-            cmd
-        }
-    };
     println!("入口の受入コマンドが、基準の版と違う");
-    println!("  基準: {}", display_command(command.clone()));
-    println!("  この版: {}", display_command(current));
     let tree = repo
         .store()
         .and_then(|store| tempfile::tempdir_in(store).ok())
@@ -1053,32 +1117,68 @@ fn gate_run(repo: &Repo, start: &str) -> Result<Value, String> {
     Ok(after)
 }
 
-pub(crate) fn cmd_gate(repo: &Repo, base: &str) -> i32 {
+pub(crate) fn initial_push(base: &str) -> bool {
+    matches!(base.len(), 40 | 64) && base.bytes().all(|b| b == b'0')
+}
+
+// 比較元を取得できない場合と、最初の commit に親が存在しない場合を分ける。
+fn comparison_start(repo: &Repo, base: &str) -> Result<Option<String>, ()> {
     if repo.head.is_empty() {
-        return 0;
+        return Err(());
     }
-    let base = if base.bytes().all(|b| b == b'0') {
-        &repo.sha
+    let target = if initial_push(base) && repo.sha.is_empty() {
+        repo.head.clone()
+    } else if base.is_empty() || initial_push(base) {
+        repo.sha.clone()
     } else {
-        base
+        repo.rev(base)
     };
-    let mut start = if base.is_empty() {
-        String::new()
-    } else {
-        repo.git(&["merge-base", base, "HEAD"]).1
-    };
-    if start == repo.head {
-        start = repo.rev("HEAD~1");
+    if target.is_empty() {
+        return Err(());
     }
-    let baseline = if start.is_empty() {
-        json!({"absent":true, "error":"基準の版が無い"})
+    let start = git_result(repo, &["merge-base", &target, "HEAD"])?;
+    if start.is_empty() {
+        return Err(());
+    }
+    if start != repo.head {
+        return Ok(Some(start));
+    }
+    parent_or_initial(repo)
+}
+
+pub(crate) fn parent_or_initial(repo: &Repo) -> Result<Option<String>, ()> {
+    let parent = repo.rev("HEAD~1");
+    if !parent.is_empty() {
+        return Ok(Some(parent));
+    }
+    if git_result(repo, &["rev-parse", "--is-shallow-repository"])? == "false"
+        && git_result(repo, &["rev-list", "--parents", "-n1", "HEAD"])? == repo.head
+    {
+        Ok(None)
     } else {
-        accept_at(repo, &start, false, None)
+        Err(())
+    }
+}
+
+pub(crate) fn cmd_gate(repo: &Repo, base: &str) -> i32 {
+    let start = match comparison_start(repo, base) {
+        Ok(Some(start)) => start,
+        Ok(None) => {
+            println!("初回のため比較する版が無い");
+            return 0;
+        }
+        Err(()) => {
+            println!("{COMPARISON_FAILED}");
+            return 1;
+        }
     };
-    if baseline["error"].is_string() && baseline["absent"] != true {
+    let baseline = accept_at(repo, &start, false, None);
+    if baseline["absent"] != true
+        && (baseline["error"].is_string() || !baseline["results"].is_object())
+    {
         println!(
             "基準の版の受入を走らせられなかった: {}",
-            s(&baseline["error"])
+            baseline["error"].as_str().unwrap_or("未確認")
         );
         return 1;
     }
@@ -1097,6 +1197,13 @@ pub(crate) fn cmd_gate(repo: &Repo, base: &str) -> i32 {
             return 1;
         }
     };
+    if after["error"].is_string() || !after["results"].is_object() {
+        println!(
+            "受入を走らせられなかった: {}",
+            after["error"].as_str().unwrap_or("未確認")
+        );
+        return 1;
+    }
     let now = &after["results"];
     let green: BTreeSet<_> = entries(before)
         .filter(|(_, r)| r["ok"] == true)
@@ -1111,9 +1218,6 @@ pub(crate) fn cmd_gate(repo: &Repo, base: &str) -> i32 {
             "赤になった"
         };
         println!("{id} {} … 緑だった受入が{change}", s(&before[id]["text"]));
-    }
-    if let Some(error) = after["error"].as_str() {
-        println!("受入を走らせられなかった: {error}");
     }
     let mut red: Vec<_> = entries(now)
         .filter(|(_, r)| r["ok"] != true)
@@ -1132,9 +1236,6 @@ pub(crate) fn cmd_gate(repo: &Repo, base: &str) -> i32 {
     );
     for id in red {
         println!("  赤 {id} {}", s(&now[id]["text"]));
-        for line in strings(&now[id]["tail"]) {
-            println!("      {line}");
-        }
     }
     if broken {
         return 1;

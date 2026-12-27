@@ -93,17 +93,6 @@ fn save(path: &Path, data: &Value) -> io::Result<()> {
     Ok(())
 }
 
-fn last_line(text: &str) -> String {
-    text.lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("")
-        .chars()
-        .take(200)
-        .collect()
-}
-
 fn guide(repo: &Repo) -> String {
     let exe = env::current_exe()
         .and_then(|p| p.canonicalize().or(Ok(p)))
@@ -136,6 +125,32 @@ fn session_file(repo: &Repo, hook: &Value) -> Option<PathBuf> {
     Some(repo.store()?.join("session").join(format!("{sid}.json")))
 }
 
+// 状態ファイルは保存時に置き換わるため、その親ディレクトリをロックする。
+fn session_lock(path: &Path) -> io::Result<fs::File> {
+    use fs::TryLockError;
+    let dir = path.parent().unwrap();
+    fs::create_dir_all(dir)?;
+    let lock = fs::File::open(dir)?;
+    let end = process::deadline(Duration::from_secs(2));
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(TryLockError::Error(e)) => return Err(e),
+            Err(TryLockError::WouldBlock) if std::time::Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            Err(TryLockError::WouldBlock) => return Err(io::ErrorKind::TimedOut.into()),
+        }
+    }
+}
+
+const SESSION_FAILED: &str = "harness: セッションの記録を更新できないため未確認";
+
+fn session_error() -> i32 {
+    println!("{}", py_json(&json!({"systemMessage":SESSION_FAILED})));
+    0
+}
+
 fn run(mut args: Vec<String>) -> i32 {
     if let [sub, sha, mode] = args.as_slice() {
         if sub == "__accept_worker" {
@@ -147,6 +162,9 @@ fn run(mut args: Vec<String>) -> i32 {
     args.retain(|a| a != tampering);
     let sub = args.first().map_or("", String::as_str);
     let flag = |name: &str| args.iter().any(|s| s == name);
+    if flag("--hook") {
+        process::begin_hook();
+    }
     let base = args.get(1).map_or("", String::as_str);
     if scan {
         let Some(repo) = Repo::find() else {
@@ -180,7 +198,21 @@ fn run(mut args: Vec<String>) -> i32 {
             };
         }
     }
-    let Some(repo) = Repo::find() else { return 0 };
+    let Some(repo) = Repo::find() else {
+        if sub == "gate" {
+            println!("{COMPARISON_FAILED}");
+            return 1;
+        }
+        if process::hook_remaining() == Some(Duration::ZERO) {
+            println!("{}", py_json(&json!({"systemMessage":"harness: 制限時間内に確認できなかった（未確認）"})));
+            return i32::from(flag("--wellformed"));
+        }
+        if sub == "check" && flag("--wellformed") {
+            println!("まだ整っていない\n  Gitリポジトリではない");
+            return 1;
+        }
+        return 0;
+    };
     if sub == "gate" {
         return cmd_gate(&repo, base);
     }
@@ -192,22 +224,41 @@ fn run(mut args: Vec<String>) -> i32 {
         if let Some(entry) = entry {
             return cmd_wellformed(&repo, &entry);
         }
-        println!("まだ整っていない\n  入口が無い（AGENTS.md に「## 進め方」と「- 正本: <ProjectのURL>」）");
+        println!("まだ整っていない\n  入口が無い（AGENTS.md に「## 進め方」と「- Linearプロジェクト: <ProjectのURL>」）");
         return 1;
     }
     let hook = if flag("--hook") {
-        serde_json::from_reader::<_, Value>(io::stdin().lock()).unwrap_or_default()
+        let parsed = process::read_hook().ok().and_then(|input| {
+            if input.is_empty() {
+                Some(json!({}))
+            } else {
+                serde_json::from_slice::<Value>(&input)
+                    .ok()
+                    .filter(Value::is_object)
+            }
+        });
+        let Some(hook) = parsed else {
+            println!(
+                "{}",
+                py_json(&json!({"systemMessage":"harness: フックの入力を読めないため未確認"}))
+            );
+            return 0;
+        };
+        hook
     } else {
         Value::Null
     };
     let Some(entry) = entry else {
         if sub == "status" && hook["hook_event_name"] == "SessionStart" {
-            if let Some(path) = session_file(&repo, &hook).filter(|p| !p.exists()) {
-                let _ = save(
-                    &path,
-                    &json!({"keys": [], "blocks": {}, "started": now(), "head": repo.head,
-                                          "reviews_done": [], "building": true}),
-                );
+            if let Some(path) = session_file(&repo, &hook) {
+                let Ok(_guard) = session_lock(&path) else {
+                    return session_error();
+                };
+                let initial = json!({"keys": [], "blocks": {}, "started": now(), "head": repo.head,
+                                     "reviews_done": [], "building": true});
+                if !path.exists() && save(&path, &initial).is_err() {
+                    return session_error();
+                }
             }
         }
         return 0;

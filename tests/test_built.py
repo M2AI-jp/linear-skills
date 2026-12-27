@@ -27,7 +27,7 @@ CLOSED = {"CODEX_SANDBOX_NETWORK_DISABLED": "1"}        # Codex が、ネット�
 def entry(w):
     """入口のブロック。World(entry=False) の場所に、あとから書く。"""
     return ("\n## 進め方\n"
-            "- 正本: https://linear.app/demo/project/demo-0123456789ab\n"
+            "- Linearプロジェクト: https://linear.app/demo/project/demo-0123456789ab\n"
             f"- Linearの叩き方: `python3 {os.path.join(w.dir, 'fake_linear.py')} {w.fixture}`\n"
             f"- 受入: `{base.HARNESS} accept`（出力は Issue ID ごとの緑・赤）\n"
             "- モジュール: app = 予約\n"
@@ -122,7 +122,7 @@ class BuiltBySessionTest(unittest.TestCase):
         build(self, human=False)                                            # 建て終わっていないまま、次のセッションが始まった
         later = {"hook_event_name": "SessionStart", "session_id": "s2"}
         rc, out = self.w.run("status", hook=later)
-        self.assertIn("現在地（導出", json.loads(out)["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("現在地（基準", json.loads(out)["hookSpecificOutput"]["additionalContext"])
         self.assertEqual(self.w.run("check", hook={"hook_event_name": "Stop", "session_id": "s2"}), (0, ""))
 
     def test_an_entry_present_at_start_is_not_judged_as_a_build(self):
@@ -263,7 +263,7 @@ class CodexBuildTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, out[-800:])
         self.assertEqual(len(self.requests), 2, out[-800:])
         first, second = (json.dumps(json.loads(body), ensure_ascii=False) for body in self.requests)
-        self.assertNotIn("現在地（導出", first)                     # 入口が無い間、開始のフックは黙っている
+        self.assertNotIn("現在地（基準", first)                     # 入口が無い間、開始のフックは黙っている
         self.assertNotIn(NOT_YET, first)
         self.assertIn(NOT_YET, second)                              # 止められた理由が、次の手の入力に入る
         self.assertIn(NO_PERSON, second)

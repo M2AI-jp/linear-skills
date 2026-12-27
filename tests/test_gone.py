@@ -59,10 +59,8 @@ class UnstoppableOldRunTest(unittest.TestCase):
 
     def setUp(self):
         slow.SlowAcceptanceTest.setUp(self)
-        self.release = os.path.join(self.w.dir, "release")
-        self.env["RELEASE"] = self.release
         self.addCleanup(lambda: open(self.release, "a").close())
-        self.slow("DEMO-1", True, body='while [ ! -f "$RELEASE" ]; do sleep 0.1; done')
+        self.slow("DEMO-1", True, body="while [ ! -f {release} ]; do sleep 0.1; done")
         self.w.commit("解放されるまで終わらない受入")
 
     def test_it_waits_instead_of_crashing(self):
