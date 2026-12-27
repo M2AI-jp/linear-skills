@@ -29,7 +29,8 @@ fn is_accept_script(path: &str) -> bool {
 }
 
 fn is_rust_path(path: &str) -> bool {
-    path.len() >= 3 && path[path.len() - 3..].eq_ignore_ascii_case(".rs")
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("rs"))
 }
 
 fn raw_string_hashes(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
@@ -359,14 +360,14 @@ fn inspect(repo: &Repo, base: &str) -> Result<bool, String> {
             Err(format!("git {} が失敗した", args[0]))
         }
     };
-    let base_given = !base.is_empty() && !base.chars().all(|c| c == '0');
+    let base_given = !base.is_empty() && !crate::initial_push(base);
     let mut start = if base_given {
         let sha = repo.rev(base);
         if sha.is_empty() {
             return Err("基準の版が無い".into());
         }
         if !repo.head.is_empty() {
-            git(&["merge-base", &sha, "HEAD"]).unwrap_or(sha)
+            git(&["merge-base", &sha, "HEAD"])?
         } else {
             sha
         }
@@ -375,8 +376,20 @@ fn inspect(repo: &Repo, base: &str) -> Result<bool, String> {
     } else {
         repo.head.clone()
     };
-    if !base_given && start == repo.head && repo.loose().is_empty() {
-        start = repo.rev("HEAD^");
+    if start.is_empty() && !repo.head.is_empty() {
+        return Err(crate::COMPARISON_FAILED.into());
+    }
+    if !base_given
+        && !repo.head.is_empty()
+        && start == repo.head
+        && repo
+            .loose()
+            .map_err(|_| "git status が失敗した")?
+            .is_empty()
+    {
+        start = crate::parent_or_initial(repo)
+            .map_err(|_| crate::COMPARISON_FAILED)?
+            .unwrap_or_default();
     }
 
     // -z preserves spaces and Japanese names. Compare renames as one file.

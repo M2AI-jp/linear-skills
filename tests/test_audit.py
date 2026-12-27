@@ -1,7 +1,7 @@
 """MAT-1931: 監査で残った穴。走らせられなかった基準の版、受入を走らせる場所の残りもの、受入を変えてよい場合の言い方。
 
 1. 統合の門は、基準の版の受入を走らせられなかったら、通さない（緑だった受入が分からない）。
-   基準の版そのものに受入が無い・受入コマンドが行を出さずに落ちる、は別。そこでは守るものが無く、直す変更を入れられなくなるので、理由を言って通す。
+   受入コマンドが行を出さずに失敗した場合も通さない。基準の版そのものに受入が無いときは理由を言って通す。
    走らせられなかった、という結果は覚えない。次に呼ばれたら、やり直す。
 2. 受入を走らせる場所は、版をまたいで使い回す。前の版の受入が作った、追跡されていないファイル（無視されているものも）を残さない。
 3. 受入が、Issueに書いた版から変わっているときの直し方は、見直しで直した場合も言う。
@@ -57,21 +57,32 @@ class GateBaseTest(unittest.TestCase):
         self.assertIn("基準の版の受入を走らせられなかった", out)
         self.assertNotIn("通す", out)
 
-    def test_a_base_whose_own_command_fails_is_let_through_with_the_reason(self):
+    def test_a_failed_base_command_is_not_absence_and_its_stderr_is_not_printed(self):
         self.command("sh -c 'echo 壊れている >&2; exit 3'", "受入コマンドが壊れた版が main に入っている")
         self.w.git("checkout", "-q", "-b", "work")
-        self.command(f"{base.HARNESS} accept", "受入コマンドを直す")              # 直す変更は、入れられなければならない
+        self.command(f"{base.HARNESS} accept", "受入コマンドを直す")
         rc, out = self.w.run("gate", "main")
-        self.assertEqual(rc, 0, out)
-        self.assertIn("基準の版に受入が無い", out)
-        self.assertIn("壊れている", out)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("受入コマンドが失敗した（終了コード 3）", out)
+        self.assertNotIn("壊れている", out)
+        self.assertNotIn("通す", out)
+
+    def test_failed_current_command_is_not_clean_even_with_no_green_baseline(self):
+        self.command("if grep -q v1 app/main.txt; then echo 赤 DEMO-1; exit 1; fi; echo PRIVATE; exit 9", "基準は赤")
+        self.w.write("app/main.txt", "v2\n")
+        self.w.commit("受入を走らせられない版")
+        rc, out = self.w.run("gate", "main")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("終了コード 9", out)
+        self.assertNotIn("PRIVATE", out)
+        self.assertNotIn("緑のまま", out)
 
     def test_a_base_from_before_the_entry_is_let_through(self):
         w = base.World(entry=False)
         self.addCleanup(w.close)
         w.commit("入口の無い版")
         w.git("checkout", "-q", "-b", "work")
-        w.write("AGENTS.md", "# demo\n\n## 進め方\n- 正本: https://linear.app/demo/project/demo-0123456789ab\n"
+        w.write("AGENTS.md", "# demo\n\n## 進め方\n- Linearプロジェクト: https://linear.app/demo/project/demo-0123456789ab\n"
                 f"- 受入: `{base.HARNESS} accept`\n")
         w.accept("DEMO-1", True)
         w.commit("入口と受入を足す")
@@ -93,15 +104,14 @@ class GateBaseTest(unittest.TestCase):
         with open(marker, encoding="utf-8") as f:
             self.assertEqual(f.read().splitlines(), ["ran"])
 
-    def test_reported_results_are_protected_even_if_the_command_exits_nonzero(self):
+    def test_nonzero_with_only_green_lines_is_incomplete(self):
         self.command("sh -c 'if grep -q v1 app/main.txt; then echo 緑 DEMO-1 守るべき受入; else echo 赤 DEMO-1 壊れた受入; fi; exit 1'", "結果を出して異常終了する受入")
         self.w.git("checkout", "-q", "-b", "work")
         self.w.write("app/main.txt", "v2\n")
         self.w.commit("アプリを壊す（受入コマンドは同じ）")
         rc, out = self.w.run("gate", "main")
         self.assertEqual(rc, 1, out)
-        self.assertIn("DEMO-1", out)
-        self.assertIn("緑だった受入が赤になった", out)
+        self.assertIn("受入コマンドが失敗した（終了コード 1）", out)
         self.assertNotIn("基準の版に受入が無い", out)
 
 

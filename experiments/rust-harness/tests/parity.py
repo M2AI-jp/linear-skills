@@ -1,6 +1,6 @@
 """一時 Git に両版を別々に置き、標準出力・標準エラーをバイト単位で、終了コードを数値で比較する。
 
-python3 experiments/rust-harness/tests/parity.py          # 全50件
+python3 experiments/rust-harness/tests/parity.py          # 全件
 python3 experiments/rust-harness/tests/parity.py 22 39   # 番号指定で再現
 """
 import argparse
@@ -14,13 +14,13 @@ import sys
 EXPERIMENT = Path(__file__).resolve().parents[1]
 ROOT = EXPERIMENT.parents[1]
 PYTHON = ROOT / "skills/linear-workflow/harness"
-RUST = EXPERIMENT / "target/release/harness"
+RUST = Path(os.environ.get("CARGO_TARGET_DIR", EXPERIMENT / "target")).resolve() / "release/harness"
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "tests"))
-from test_harness import World, issue
+from test_harness import World, issue, page
 
 ENTRY = """## 進め方
-- 正本: https://linear.app/demo/project/demo-local
+- Linearプロジェクト: https://linear.app/demo/project/demo-local
 - Linearの叩き方: `python3 ../fake_linear.py ../linear.json`
 - 受入: `harness accept`
 - モジュール: app = 予約
@@ -74,6 +74,8 @@ class Scenario(World):
         p = subprocess.run([self.binary, *args], cwd=self.repo, env={**self.env, **(env or {})},
                            input=stdin, capture_output=True, timeout=30)
         self.outputs.append((args, p.returncode, p.stdout, p.stderr))
+        if b"PRIVATE-CANARY" in p.stdout + p.stderr:
+            raise AssertionError("テスト用の秘密文字列が出力された")
         if p.returncode != rc or any(s.encode() not in p.stdout for s in expected):
             raise AssertionError(f"{args} 期待値 {rc} {expected!r}, 実際 {p.returncode}\n"
                                  + (p.stdout + p.stderr).decode(errors="backslashreplace"))
@@ -82,6 +84,25 @@ class Scenario(World):
                 path = self.root / name
                 self.outputs.append((name, path.read_bytes() if path.is_file() else None))
         return p.stdout
+
+    def scripted(self, responses, *expected):
+        """返信を順に返し、両版の問い合わせ本文と変数も比較する。"""
+        transcript = Path(self.dir, "requests")
+        transcript.write_text("")
+        Path(self.fixture).write_text(json.dumps(responses))
+        Path(self.dir, "fake_linear.py").write_text("""
+import json, pathlib, sys
+log = pathlib.Path(sys.argv[1]).with_name("requests")
+index = len(log.read_text().splitlines())
+with log.open("a") as f:
+    print(json.dumps(json.load(sys.stdin), sort_keys=True), file=f)
+print(json.dumps(json.loads(pathlib.Path(sys.argv[1]).read_text())[index]))
+""")
+        out = self.run("status", *expected)
+        requests = [json.loads(line) for line in transcript.read_text().splitlines()]
+        assert len(requests) == len(responses), "送信回数が違う"
+        self.outputs.append(("requests", requests))
+        return out, requests
 
     def auto_issue(self, sha, state="completed", blocked_by=(), ident="DEMO-1"):
         return issue(ident, state, self.auto(ident, sha), blocked_by=blocked_by)
@@ -181,12 +202,12 @@ def missing_human(w):
 
 
 @case
-def accept_tail(w):
+def accept_diagnostics(w):
     w.accept("DEMO-2")
     w.write("accept/helper", "#!/bin/sh\nexit 1\n", True)
     w.write("accept/DEMO-3_skip", "実行不可")
-    w.write("accept/DEMO-10_bad", "#!/bin/sh\n# バイト列\nseq 20\nprintf '\\343\\201' >&2\nexit 1\n", True)
-    w.run("accept", "赤 DEMO-10 バイト列", "    20\n    �", "緑 DEMO-2", rc=1)
+    w.write("accept/DEMO-10_bad", "#!/bin/sh\n# バイト列\nseq 20\necho PRIVATE-CANARY >&2\nexit 1\n", True)
+    w.run("accept", "赤 DEMO-10 バイト列", "    終了コード 1", "緑 DEMO-2", rc=1)
 
 
 @case
@@ -210,7 +231,8 @@ def offline_sandbox(w):
     w.one()
     w.linear([], down=True)
     env = {"CODEX_SANDBOX_NETWORK_DISABLED": "1"}
-    w.run("status", "Linear  届かない: network down", "サンドボックスの外", env=env)
+    out = w.run("status", "Linear コマンドが失敗した（終了コード 1）", "サンドボックスの外", "未確認", env=env)
+    assert b"network down" not in out and "食い違い  なし".encode() not in out
     w.run("check", "状態を確かめずに通した", env=env, hook=STOP)
 
 
@@ -482,7 +504,8 @@ def gate_regression(w):
     base = w.one()
     w.write("accept/DEMO-1_again", "#!/bin/sh\n# 重複\necho 'red DEMO-99 tail'\nexit 1\n", True)
     w.commit()
-    w.run(f"gate {base}", "緑だった受入が赤になった", "赤 1（DEMO-1）", "      red DEMO-99 tail", rc=1)
+    out = w.run(f"gate {base}", "緑だった受入が赤になった", "赤 1（DEMO-1）", rc=1)
+    assert b"DEMO-99" not in out
 
 
 @case
@@ -498,7 +521,7 @@ def gate_new_red_allowed(w):
     w.one()
     w.accept("DEMO-2", False)
     w.commit()
-    w.run("gate 0000000", "赤 1（DEMO-2）", "緑だった受入 1 本は緑のまま")
+    w.run("gate " + "0" * 40, "赤 1（DEMO-2）", "緑だった受入 1 本は緑のまま")
 
 
 @case
@@ -537,6 +560,122 @@ def main_moves_during_hook(w):
     assert not list((w.root / ".git/harness/accept").glob(old + ".*"))
 
 
+def project_page(cursor=None, name="予約"):
+    return {"data": {"project": {"id": "p1", "name": "デモ", "status": {"type": "started", "name": "Started"},
+                                 "projectMilestones": page([{"name": name}], cursor)}}}
+
+
+@case
+def paginated_milestones_and_dependencies(w):
+    w.commit()
+    first = issue("DEMO-1", "unstarted", "受入（人）: 確認",
+                  blocked_by={f"DEMO-{n}": "completed" for n in range(10, 40)})
+    first["inverseRelations"]["pageInfo"] = {"hasNextPage": True, "endCursor": "r2"}
+    last = issue("DEMO-1", "unstarted", blocked_by=["DEMO-8"])["inverseRelations"]
+    replies = [project_page("m2"), project_page(name="連携"),
+               {"data": {"issues": page([first], "i2")}},
+               {"data": {"issue": {"identifier": "DEMO-1", "inverseRelations": last}}},
+               {"data": {"issues": page([HUMAN])}}]
+    _, requests = w.scripted(replies, "Milestone「連携」", "待ち  DEMO-1 題 DEMO-1（DEMO-8 待ち）", "前線  DEMO-8")
+    assert [r["variables"] for r in requests] == [
+        {"id": "local", "after": None}, {"id": "local", "after": "m2"},
+        {"id": "p1", "after": None}, {"id": "DEMO-1", "after": "r2"}, {"id": "p1", "after": "i2"}]
+    assert all(set(r) == {"query", "variables"} and r["query"].startswith("query") for r in requests)
+
+
+@case
+def cyclic_cursor(w):
+    w.commit()
+    replies = [project_page()]
+    for n, cursor in enumerate(["a", "b", "a"], 1):
+        replies.append({"data": {"issues": page([issue(f"DEMO-{n}", "unstarted")], cursor)}})
+    out, _ = w.scripted(replies, "Linearがエラーを返した", "未確認")
+    assert "食い違い  なし".encode() not in out and b"DEMO-" not in out
+
+
+@case
+def incomplete_linear_result(w):
+    w.commit()
+    partial = issue("DEMO-1", "unstarted")
+    del partial["inverseRelations"]["pageInfo"]
+    for reply in [{"data": {"issues": {"nodes": []}}},
+                  {"data": {"issues": page([partial])}},
+                  {"data": {"issues": page([HUMAN])}, "errors": [{"message": "PRIVATE-CANARY"}]}]:
+        out, _ = w.scripted([project_page(), reply], "Linearがエラーを返した", "未確認")
+        assert "食い違い  なし".encode() not in out and b"DEMO-" not in out
+
+
+@case
+def linear_command_diagnostics(w):
+    w.one()
+    Path(w.dir, "fake_linear.py").write_text("""
+import sys
+print("PRIVATE-CANARY")
+sys.exit("PRIVATE-CANARY")
+""")
+    w.run("status", "Linear コマンドが失敗した（終了コード 1）", "未確認", hook=START)
+    w.run("check", "未確認", hook=STOP)
+    w.run("check --wellformed", "未確認", rc=1)
+    Path(w.dir, "fake_linear.py").write_text('print("PRIVATE-CANARY")')
+    w.run("status", "Linearがエラーを返した", "未確認")
+
+
+@case
+def child_environment(w):
+    w.write("accept/DEMO-1_check", '#!/bin/sh\n[ -z "$PRIVATE_TOKEN$AWS_SECRET_ACCESS_KEY" ]\n', True)
+    sha = w.commit()
+    w.linear([w.auto_issue(sha), HUMAN])
+    fake = Path(w.dir, "fake_linear.py")
+    fake.write_text("import os\nassert not {'PRIVATE_TOKEN', 'AWS_SECRET_ACCESS_KEY'} & os.environ.keys()\n"
+                    + fake.read_text())
+    env = {"PRIVATE_TOKEN": "PRIVATE-CANARY", "AWS_SECRET_ACCESS_KEY": "PRIVATE-CANARY"}
+    w.run("accept", "緑 DEMO-1", env=env)
+    w.run("status", "緑 1", "食い違い  なし", env=env)
+
+
+@case
+def missing_comparison(w):
+    w.one()
+    w.run("gate " + "0" * 40, "初回のため比較する版が無い")
+    for base in ["missing-ref", "0000000"]:
+        out = w.run(f"gate {base}", "比較する版を取得できない", "未確認", rc=1)
+        assert "通す".encode() not in out
+
+
+@case
+def failed_baseline_command(w):
+    w.write("AGENTS.md", ENTRY.replace("harness accept", "echo PRIVATE-CANARY >&2; exit 3"))
+    base = w.commit()
+    w.write("AGENTS.md", ENTRY)
+    w.one()
+    out = w.run(f"gate {base}", "受入コマンドが失敗した（終了コード 3）", rc=1)
+    assert "通す".encode() not in out
+
+
+@case
+def shared_hook_deadline(w):
+    w.one()
+    w.run("status", "食い違い  なし")  # 受入の初回実行を計測から外す。
+    fake = Path(w.dir, "fake_linear.py")
+    fake.write_text("import time\ntime.sleep(1.25)\n" + fake.read_text())
+    out = w.run("status", "未確認", hook=START, env={"HARNESS_HOOK_TIMEOUT": "2"})
+    assert "食い違い  なし".encode() not in out and "時間".encode() in out
+
+
+@case
+def cannot_execute_acceptance(w):
+    w.write("accept/DEMO-1_check", "#!/bin/sh\n# 実行ビットが無い\nexit 0\n")
+    w.accept("DEMO-2")
+    w.run("accept", "赤 DEMO-1 実行ビットが無い", "受入を実行できない", "緑 DEMO-2", rc=2)
+
+
+@case
+def oversized_linear_output(w):
+    w.one()
+    Path(w.dir, "fake_linear.py").write_text('print("PRIVATE-CANARY" + "x" * (8 << 20))')
+    w.run("status", "Linear の応答が大きすぎる", "未確認")
+
+
 def exercise(fn, binary):
     w = Scenario()
     try:
@@ -569,8 +708,8 @@ def main():
     args = parser.parse_args()
     if not args.rust.is_file():
         parser.error(f"先に cargo build --release を実行してください ({args.rust})")
-    if len(CASES) != 50:
-        parser.error(f"シナリオ数が50ではありません ({len(CASES)})")
+    if len(CASES) != 60:
+        parser.error(f"シナリオ数が60ではありません ({len(CASES)})")
     selected = sorted(set(args.cases)) or range(1, len(CASES) + 1)
     failures = []
     for n in selected:
@@ -584,7 +723,8 @@ def main():
             print(f"FAIL {n:02} {fn.__name__}\n{error!s}", flush=True)
         else:
             print(f"PASS {n:02} {fn.__name__}", flush=True)
-    print(f"一致 {len(selected) - len(failures)}/{len(selected)}", "不一致", failures)
+    print(f"実行 {len(selected)} 件、指定外 {len(CASES) - len(selected)} 件、"
+          f"一致 {len(selected) - len(failures)} 件、不一致 {failures}")
     return int(bool(failures))
 
 

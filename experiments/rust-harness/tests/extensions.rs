@@ -12,10 +12,19 @@ use std::{
 const HARNESS: &str = env!("CARGO_BIN_EXE_harness");
 const SCAN: &str = "--check-test-tampering";
 
-fn git(root: &Path, args: &[&str]) {
-    let status = Command::new("git")
+fn isolated(root: &Path, executable: &str) -> Command {
+    let mut cmd = Command::new(executable);
+    cmd.env_clear()
         .current_dir(root)
+        .env("HOME", root)
+        .env("PATH", std::env::var_os("PATH").unwrap())
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    cmd
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let status = isolated(root, "git")
         .args([
             "-c",
             "user.name=test",
@@ -40,13 +49,8 @@ fn commit(root: &Path) {
 }
 
 fn harness(root: &Path) -> Command {
-    let mut cmd = Command::new(HARNESS);
-    cmd.current_dir(root)
-        .env("PIDFILE", root.join("pid"))
-        .env("HARNESS_TIMEOUT", "1")
-        .env_remove("LINEAR_API_KEY")
-        .env_remove("CODEX_SANDBOX")
-        .env_remove("CODEX_SANDBOX_NETWORK_DISABLED");
+    let mut cmd = isolated(root, HARNESS);
+    cmd.env("HARNESS_TIMEOUT", "1");
     cmd
 }
 
@@ -105,6 +109,12 @@ fn scan_excludes_comments_literals_production_and_unchanged_skips() {
     assert!(run(root, &[SCAN, "no-such-ref"], 1).contains("検査ができなかった"));
 }
 
+// A nested acceptance can run in a separate checkout. Use the fixture's
+// absolute path without asking the production process to forward test variables.
+fn pid_file(root: &Path) -> String {
+    root.join("pid").to_string_lossy().replace('\'', "'\\''")
+}
+
 // The shell exits on TERM, but its child ignores TERM and closes both pipes.
 // Waiting on just the shell or stopping when pipes close would leak this child.
 fn slow(root: &Path) {
@@ -112,10 +122,13 @@ fn slow(root: &Path) {
     write(
         root,
         name,
-        r#"#!/bin/sh
-sh -c 'trap "" TERM; echo $$ > "$PIDFILE"; exec sleep 20' >/dev/null 2>&1 &
+        &format!(
+            r#"#!/bin/sh
+sh -c 'trap "" TERM; echo $$ > "$1"; exec sleep 20' _ '{}' >/dev/null 2>&1 &
 wait
 "#,
+            pid_file(root)
+        ),
     );
     fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o755)).unwrap();
 }
@@ -153,11 +166,15 @@ fn advancing_main_cancels_nested_groups_even_with_closed_pipes() {
     git(root, &["init", "-qb", "main"]);
     slow(root);
     write(root, "AGENTS.md", &format!(
-        "## 進め方\n- 正本: https://linear.app/test/project/p-123\n- Linearの叩き方: `cat mock.json`\n- 受入: `HARNESS_TIMEOUT=60 \"{HARNESS}\" accept`\n"));
+        "## 進め方\n- Linearプロジェクト: https://linear.app/test/project/p-123\n- Linearの叩き方: `cat mock.json`\n- 受入: `HARNESS_TIMEOUT=60 \"{HARNESS}\" accept`\n"));
     write(
         root,
         "mock.json",
-        r#"{"data":{"project":{"id":"p"},"issues":{"nodes":[]}}}"#,
+        r#"{"data":{
+          "project":{"id":"p","name":"Demo","status":{"type":"started","name":"Started"},
+            "projectMilestones":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}},
+          "issues":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}
+        }}"#,
     );
     commit(root);
     let mut hook = harness(root)
@@ -252,12 +269,15 @@ fn normal_test_exit_kills_background_daemon_with_closed_pipes() {
     write(
         root,
         name,
-        r#"#!/bin/sh
+        &format!(
+            r#"#!/bin/sh
 # 背景プロセスを残して即終了する受入
-sh -c 'echo $$ > "$PIDFILE"; exec sleep 20' >/dev/null 2>&1 &
+sh -c 'echo $$ > "$1"; exec sleep 20' _ '{}' >/dev/null 2>&1 &
 sleep 0.1
 exit 0
 "#,
+            pid_file(root)
+        ),
     );
     fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o755)).unwrap();
     let out = run(root, &["accept"], 0);
@@ -270,7 +290,7 @@ fn sigterm_during_a_linear_call_prints_nothing_like_python() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-qb", "main"]);
-    write(root, "AGENTS.md", "## 進め方\n- 正本: https://linear.app/test/project/p-123\n- Linearの叩き方: `touch started; sleep 10`\n- 受入: `true`\n");
+    write(root, "AGENTS.md", "## 進め方\n- Linearプロジェクト: https://linear.app/test/project/p-123\n- Linearの叩き方: `touch started; sleep 10`\n- 受入: `true`\n");
     commit(root);
     for args in [&["status"][..], &["check", "--hook"]] {
         let _ = fs::remove_file(root.join("started"));
@@ -334,6 +354,13 @@ fn scan_after(path: &str, before: &str, change: impl FnOnce(&Path), expected: i3
     commit(root);
     change(root);
     run(root, &[SCAN], expected)
+}
+
+#[test]
+fn scan_handles_a_multibyte_character_before_a_short_extension() {
+    let path = "tests/確認.c";
+    let found = scan_after(path, "assert(ok);\n", |root| write(root, path, ""), 1);
+    assert!(found.contains("tests/確認.c … アサーション削除"), "{found}");
 }
 
 #[test]

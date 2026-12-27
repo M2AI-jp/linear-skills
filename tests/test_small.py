@@ -143,10 +143,11 @@ class AcceptanceEnvironmentTest(unittest.TestCase):
         w = self.w = base.World()
         self.addCleanup(w.close)
         w.write("accept/DEMO-1_check", "#!/bin/sh\n# 受入に、Linear の鍵と、本物の作業ツリーの場所が渡っていない\n"
-                '[ -z "$LINEAR_API_KEY" ] && [ -z "$HARNESS_ROOT" ]\n', True)
+                '[ -z "$LINEAR_API_KEY$LINEAR_READ_ONLY_API_KEY$HARNESS_ROOT$EXTRA_VAR$GITHUB_TOKEN" ]\n', True)
         sha = w.commit("受入を置く")
         w.linear([issue("DEMO-1", "completed", w.auto("DEMO-1", sha))])
-        self.env = {"LINEAR_API_KEY": "lin_api_secret", "HARNESS_ROOT": w.repo}
+        self.env = {"LINEAR_API_KEY": "lin_api_secret", "HARNESS_ROOT": w.repo, "LINEAR_READ_ONLY_API_KEY": "fake_ro",
+                    "EXTRA_VAR": "private", "GITHUB_TOKEN": "fake_secret"}
 
     def test_the_key_and_the_working_tree_are_not_handed_to_an_acceptance(self):
         self.assertIn("受入  緑 1 ／ 赤 0 ／ 未実装 0", self.w.run("status", env=self.env)[1])

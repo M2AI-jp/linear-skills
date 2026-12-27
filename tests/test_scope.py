@@ -62,7 +62,7 @@ class ScopeTest(unittest.TestCase):
         with open(self.w.fixture, "w", encoding="utf-8") as f:
             json.dump({"issues": self.issues,
                        "project": {"id": "p1", "name": "デモ", "status": {"type": "started", "name": "started"},
-                                   "projectMilestones": {"nodes": [{"name": n} for n in milestones]}}},
+                                   "projectMilestones": base.page([{"name": n} for n in milestones])}},
                       f, ensure_ascii=False)
 
     def issue(self, ident, milestone, sha, review):
@@ -105,7 +105,7 @@ class ScopeTest(unittest.TestCase):
     def assert_blocked(self, ident, path):
         rc, out = self.w.run("check", hook=STOP)
         self.assertEqual(rc, 0, out)
-        self.assertTrue(out, "越境しても停止の門が通した")
+        self.assertTrue(out, "担当外のファイルを変更しても停止の門が通した")
         decision = json.loads(out)
         self.assertEqual(decision["decision"], "block", out)
         self.assert_named(decision["reason"].splitlines(), ident, path)
@@ -190,10 +190,10 @@ class ScopeTest(unittest.TestCase):
         self.w.git("checkout", "-q", "demo-2-list")
         self.w.write("lib/util.txt", "v2\n")
         self.w.commit()
-        with self.subTest(when="越境中"):
+        with self.subTest(when="担当外のファイルを変更したとき"):
             self.assert_blocked("DEMO-2", "lib/util.txt")
         self.w.write("lib/util.txt", "v1\n")
-        self.w.commit("越境を戻す")
+        self.w.commit("担当外の変更を戻す")
         self.assert_clean()
         self.assertEqual(self.w.run("check", hook=STOP), (0, ""))
 

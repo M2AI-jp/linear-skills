@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::sync::LazyLock;
 
 // 配布版と同じ表示をバイナリに含め、リポジトリの外でも単体で使えるようにする。
-pub(crate) const HELP: &str = r#"harness: 導出と門。標準ライブラリだけ。モデルを呼ばず、Linearには書かない。
+pub(crate) const HELP: &str = r#"harness: 現在地の確認と統合の判定。標準ライブラリだけ。モデルを呼ばず、Linearには書かない。
 
   harness status              現在地を出す（セッション開始のフックが --hook を付けて呼ぶ）
   harness check               このセッションで生じた食い違いが残っていれば止める（停止のフックが --hook を付けて呼ぶ）
@@ -17,8 +17,8 @@ pub(crate) const HELP: &str = r#"harness: 導出と門。標準ライブラリ�
 
 入口。AGENTS.md か CLAUDE.md に置く。無いリポジトリでは、何も出さずに終わる。ブロックに書くのは、この5行だけ。
   ## 進め方
-  - 正本: <Linear Project のURL>
-  - Linearの叩き方: `<GraphQLのJSONを標準入力で受けて、応答のJSONを返すコマンド>`（無ければ環境変数 LINEAR_API_KEY）
+  - Linearプロジェクト: <Linear Project のURL>
+  - Linearの叩き方: `<GraphQLのJSONを標準入力で受けて、応答のJSONを返すコマンド>`（直接通信は LINEAR_READ_ONLY_API_KEY）
   - 受入: `<コマンド>`（行ごとに「緑 <Issue ID> 説明」か「赤 <Issue ID> 説明」を出す。ふつうは harness accept）
   - モジュール: <ディレクトリ> = <Milestone>、…、. = つなぎ
   - 確認が要る: <取り消しにくい操作>
@@ -37,7 +37,7 @@ Issue本文の受入。1行。
   受入（見直し）: <どのIssueの受入の抜け道を、別の文脈が挙げて直すか> <完了時に、リンクか commit>
 
 check --wellformed が見るもの。
-  入口の5行がある。受入コマンドが main の版で走る（自動の受入が1本も無ければ、行は出なくてよい）。Linearに届き、正本のProjectが引ける
+  入口の5行がある。受入コマンドが main の版で走る（自動の受入が1本も無ければ、行は出なくてよい）。Linearに届き、指定したProjectが引ける
   Todo・In Progress・Done のIssueに受入がある。自動なら所在があり、main の出力に行がある
   Todo の受入は赤（着手前から緑なら、何も確かめていない）。Canceled の受入は消してある
   自動の受入を持つ、開いているIssueは、受入（見直し）のIssueを待っている（Blocked by）
@@ -46,7 +46,13 @@ check --wellformed が見るもの。
   GitHub の remote があれば、CIに gate がある。受入（人）のIssueが1本ある
   commit されていない変更が無い。前線（Blocked by の無い、開いているIssue）がある"#;
 
-const KEYS: [&str; 5] = ["正本", "Linearの叩き方", "受入", "モジュール", "確認が要る"];
+const KEYS: [&str; 5] = [
+    "Linearプロジェクト",
+    "Linearの叩き方",
+    "受入",
+    "モジュール",
+    "確認が要る",
+];
 const HOOKS: [(&str, &str); 2] = [
     (".claude/settings.json", ".claude"),
     (".codex/hooks.json", ".agents"),
@@ -69,7 +75,11 @@ pub(crate) fn parse_entry(text: &str) -> Option<Value> {
             continue;
         }
         if let Some(item) = ITEM.captures(line) {
-            let key = &item[1];
+            // 以前の版の AGENTS.md からも、比較に使う受入コマンドを読めるようにする。
+            let key = match &item[1] {
+                "\u{6b63}\u{672c}" => KEYS[0],
+                other => other,
+            };
             if KEYS.contains(&key) && entry.get(key).is_none() {
                 entry[key] = item[2].trim().into();
                 continue;
@@ -77,7 +87,7 @@ pub(crate) fn parse_entry(text: &str) -> Option<Value> {
         }
         extra.push(line.trim());
     }
-    if entry["正本"].as_str().unwrap_or_default().is_empty() {
+    if s(&entry[KEYS[0]]).is_empty() {
         return None;
     }
     entry["_extra"] = json!(extra);
@@ -87,7 +97,9 @@ pub(crate) fn parse_entry(text: &str) -> Option<Value> {
 pub(crate) fn read_entry(root: &Path) -> Option<Value> {
     ["AGENTS.md", "CLAUDE.md"].iter().find_map(|name| {
         let text = fs::read_to_string(root.join(name)).ok()?;
-        parse_entry(&text)
+        let mut entry = parse_entry(&text)?;
+        entry["_root"] = json!(root.to_string_lossy());
+        Some(entry)
     })
 }
 
@@ -104,28 +116,29 @@ fn executable(path: &Path) -> bool {
     unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
 }
 
-fn title(path: &Path) -> String {
-    use std::io::{BufRead, BufReader};
-    let Ok(file) = fs::File::open(path) else {
-        return String::new();
-    };
-    let lines = BufReader::new(file)
-        .split(b'\n')
-        .take(10)
-        .map_while(Result::ok);
-    for bytes in lines {
-        let line = String::from_utf8_lossy(&bytes);
-        let line = line.trim_end_matches('\r').trim_start();
+fn script_info(path: &Path) -> io::Result<(bool, String)> {
+    use std::io::Read;
+    let mut header = Vec::new();
+    fs::File::open(path)?
+        .take(4096 * 4)
+        .read_to_end(&mut header)?;
+    let shebang = header.starts_with(b"#!");
+    let text: String = String::from_utf8_lossy(&header)
+        .chars()
+        .take(4096)
+        .collect();
+    for line in text.lines().take(10) {
+        let line = line.trim_start();
         if let Some(comment) = ["#", "//", "--"]
             .iter()
             .find_map(|prefix| line.strip_prefix(prefix))
         {
             if !comment.is_empty() && !comment.starts_with('!') {
-                return comment.trim().to_owned();
+                return Ok((shebang, comment.trim().to_owned()));
             }
         }
     }
-    String::new()
+    Ok((shebang, String::new()))
 }
 
 fn own_hook(command: &str, sub: &str) -> bool {
@@ -144,7 +157,7 @@ fn own_hook(command: &str, sub: &str) -> bool {
 pub(crate) fn cmd_accept() -> i32 {
     run_accept(
         Path::new("accept"),
-        |cmd| sh(cmd, Some(Path::new(".")), timeout(), None, true, false),
+        |cmd| sh(cmd, Path::new("."), timeout(), false),
         |line| println!("{line}"),
     )
 }
@@ -154,46 +167,59 @@ pub(crate) fn run_accept(
     mut execute: impl FnMut(&str) -> io::Result<(Option<i32>, String, String)>,
     mut emit: impl FnMut(String),
 ) -> i32 {
-    if !dir.is_dir() {
-        return 0;
-    }
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) => {
-            // 受入を1本も見られないまま、緑（終了コード0）にしない。
-            eprintln!("accept/ を読めない: {error}");
+    let entries = fs::read_dir(dir).and_then(|entries| {
+        entries
+            .map(|e| e.map(|e| e.path()))
+            .collect::<io::Result<Vec<_>>>()
+    });
+    let mut paths = match entries {
+        Ok(paths) => paths,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !dir.exists() => return 0,
+        Err(_) => {
+            eprintln!("accept/ を読めない");
             return 1;
         }
     };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     paths.sort();
     let pattern = Regex::new(&format!("^{ID}")).unwrap();
-    let mut failed = false;
+    let mut status = 0;
     for path in paths {
         let name = path.file_name().unwrap().to_string_lossy();
         let Some(id) = pattern.find(&name) else {
             continue;
         };
-        if !path.is_file() || !executable(&path) {
+        if path.is_dir() {
             continue;
         }
-        let description = title(&path);
-        // シェルがファイル名の空白やメタ文字を解釈しないよう、1つの引数にする。
-        let cmd = format!("exec './accept/{}'", name.replace('\'', "'\\''"));
-        let (rc, out, err) =
-            execute(&cmd).unwrap_or_else(|error| (None, String::new(), error.to_string()));
-        let color = if rc == Some(0) { "緑" } else { "赤" };
-        emit(format!("{color} {} {description}", id.as_str()));
-        if rc != Some(0) {
-            failed = true;
-            let combined = out + &err;
-            let lines: Vec<_> = combined.trim().lines().rev().take(15).collect();
-            for line in lines.iter().rev() {
-                emit(format!("    {line}"));
-            }
+        let info = if path.is_file() {
+            script_info(&path).ok()
+        } else {
+            None
+        };
+        // 同じ ID の補助データは実行しない。スクリプトの実行ビットが消えたら実行失敗とする。
+        if !executable(&path) && matches!(info, Some((false, _))) {
+            continue;
         }
+        let id = id.as_str();
+        let result = info.as_ref().and(path.to_str()).map(&mut execute);
+        let description = info.map(|(_, title)| title).unwrap_or_default();
+        let detail = match result {
+            Some(Ok((Some(0), _, _))) => {
+                emit(format!("緑 {id} {description}"));
+                continue;
+            }
+            Some(Ok((Some(code), _, _))) => format!("終了コード {code}"),
+            Some(Ok((None, _, timeout))) => timeout,
+            _ => {
+                status = 2;
+                "受入を実行できない".to_owned()
+            }
+        };
+        status = status.max(1);
+        emit(format!("赤 {id} {description}"));
+        emit(format!("    {detail}"));
     }
-    i32::from(failed)
+    status
 }
 
 fn github(repo: &Repo) -> bool {
@@ -474,7 +500,7 @@ pub(crate) fn wellformed_faults(repo: &Repo, entry: &Value, d: &Value) -> Vec<St
         faults.push(format!("受入を走らせられない: {error}"));
     }
     if let Some(error) = d["linear"].as_str() {
-        faults.push(linear_hint(format!("Linearに届かない: {error}")));
+        faults.push(linear_hint(format!("Linearに届かない: {error}（未確認）")));
     }
     faults.extend(
         array(&d["problems"])
@@ -521,10 +547,20 @@ mod tests {
 
     #[test]
     fn entry_keeps_the_first_value_and_names_nested_or_repeated_items() {
-        let entry = parse_entry("## 進め方\r\n- 正本： first\r\n- 正本: second\r\n### 例\n- 受入: `run`\n## 終了\n- 無関係: x").unwrap();
-        assert_eq!(entry["正本"], "first");
-        assert_eq!(entry["_extra"], json!(["- 正本: second", "### 例"]));
+        let entry = parse_entry("## 進め方\r\n- Linearプロジェクト： first\r\n- Linearプロジェクト: second\r\n### 例\n- 受入: `run`\n## 終了\n- 無関係: x").unwrap();
+        assert_eq!(entry["Linearプロジェクト"], "first");
+        assert_eq!(
+            entry["_extra"],
+            json!(["- Linearプロジェクト: second", "### 例"])
+        );
         assert_eq!(quoted(s(&entry["受入"])).as_deref(), Some("run"));
+    }
+
+    #[test]
+    fn previous_project_label_keeps_the_comparison_command() {
+        let entry = parse_entry("## 進め方\n- \u{6b63}\u{672c}: project\n- 受入: `run`").unwrap();
+        assert_eq!(entry[KEYS[0]], "project");
+        assert_eq!(entry["受入"], "`run`");
     }
 
     #[test]

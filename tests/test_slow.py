@@ -8,6 +8,7 @@ import os
 import re
 import time
 import unittest
+from shlex import quote
 
 import tests.test_harness as base
 from tests.test_sandbox import COUNTS
@@ -33,7 +34,8 @@ class SlowAcceptanceTest(unittest.TestCase):
         self.addCleanup(w.close)
         self.runs = os.path.join(w.dir, "runs")
         self.pid = os.path.join(w.dir, "pid")
-        self.env = {"HARNESS_TIMEOUT": "2", "RUNS": self.runs, "PIDFILE": self.pid}
+        self.release = os.path.join(w.dir, "release")
+        self.env = {"HARNESS_TIMEOUT": "2"}
         with open(os.path.join(w.repo, "AGENTS.md"), encoding="utf-8") as f:
             text = f.read()
         w.write("AGENTS.md", re.sub(r"(?m)^- 受入: .*$", lambda _: f"- 受入: `HARNESS_TIMEOUT=60 {base.HARNESS} accept`", text))
@@ -47,8 +49,9 @@ class SlowAcceptanceTest(unittest.TestCase):
                        base.issue("DEMO-0", "completed", "受入（見直し）: 受入の抜け道を挙げて直した https://example.com/review")]
         w.linear(self.issues)
 
-    def slow(self, ident, ok, body='sleep 2\necho {ident} >> "$RUNS"'):
-        self.w.write(f"accept/{ident}_check", f"#!/bin/sh\n# {ident} の観測できる結果\n{body.format(ident=ident)}\nexit {0 if ok else 1}\n", True)
+    def slow(self, ident, ok, body="sleep 2\necho {ident} >> {runs}"):
+        script = body.format(ident=ident, runs=quote(self.runs), pid=quote(self.pid), release=quote(self.release))
+        self.w.write(f"accept/{ident}_check", f"#!/bin/sh\n# {ident} の観測できる結果\n{script}\nexit {0 if ok else 1}\n", True)
 
     def context(self):
         rc, out = self.w.run("status", hook=START, env=self.env)
@@ -70,10 +73,8 @@ class SlowAcceptanceTest(unittest.TestCase):
 
     def test_a_hook_stops_waiting_and_the_run_goes_on_to_be_used_next_time(self):
         # 時間の長短ではなく、人が解放するまで終わらない受入で、戻った順序を確かめる。
-        release = os.path.join(self.w.dir, "release")
-        self.env["RELEASE"] = release
-        self.addCleanup(lambda: open(release, "a").close())
-        self.slow("DEMO-1", True, body='while [ ! -f "$RELEASE" ]; do sleep 0.1; done\necho {ident} >> "$RUNS"')
+        self.addCleanup(lambda: open(self.release, "a").close())
+        self.slow("DEMO-1", True, body="while [ ! -f {release} ]; do sleep 0.1; done\necho {ident} >> {runs}")
         self.w.commit("解放されるまで受入を待たせる")
         first = self.context()
         self.assertFalse(os.path.exists(self.runs))                          # 最初の受入すら終わる前に戻った
@@ -81,7 +82,7 @@ class SlowAcceptanceTest(unittest.TestCase):
         self.assertNotIn("走らせられなかった", first)                        # 途中であって、失敗ではない
         self.assertNotIn(COUNTS, first)
         self.assertIn("前線  DEMO-2 題 DEMO-2（Todo）", first)                # Linearから分かることは、待たずに出す
-        open(release, "a").close()
+        open(self.release, "a").close()
         self.until(lambda: COUNTS in self.context())
         self.assertEqual(self.ran(), ["DEMO-1", "DEMO-2", "DEMO-3"])         # 途中でやり直していない。1本ずつ、1回だけ
         place = os.path.join(self.w.repo, ".git", "harness", "accept")
@@ -113,21 +114,22 @@ class SlowAcceptanceTest(unittest.TestCase):
         self.assertIn("DEMO-1", out)
         self.assertIn("緑だった受入が赤になった", out)
 
-    def test_a_failed_background_command_is_remembered_without_restarting(self):
+    def test_a_failed_background_command_is_retried(self):
         with open(os.path.join(self.w.repo, "AGENTS.md"), encoding="utf-8") as f:
             text = f.read()
-        release = os.path.join(self.w.dir, "release")
-        self.env["RELEASE"] = release
-        self.addCleanup(lambda: open(release, "a").close())
-        self.w.write("fail.sh", '#!/bin/sh\necho run >> "$RUNS"\nwhile [ ! -f "$RELEASE" ]; do sleep 0.1; done\nexit 3\n', True)
+        self.addCleanup(lambda: open(self.release, "a").close())
+        self.w.write("fail.sh", f"#!/bin/sh\necho run >> {quote(self.runs)}\n"
+                     f"while [ ! -f {quote(self.release)} ]; do sleep 0.1; done\nexit 3\n", True)
         self.w.write("AGENTS.md", re.sub(r"(?m)^- 受入: .*$", "- 受入: `./fail.sh`", text))
         self.w.commit("行を出さずに失敗する遅いコマンド")
         self.assertIn(GOING, self.context())
-        open(release, "a").close()
+        open(self.release, "a").close()
         self.until(lambda: GOING not in self.context())                     # 終わった（行を出さずに落ちた）
-        self.assertIn("受入  走らせられなかった", self.context())
-        self.assertIn("受入  走らせられなかった", self.context())
-        self.assertEqual(self.ran(), ["run"])                               # 呼ばれるたびに、やり直していない
+        runs = self.ran()
+        out = self.context()
+        self.assertIn("受入  走らせられなかった", out)
+        self.assertNotIn("食い違い  なし", out)
+        self.assertEqual(self.ran(), runs + ["run"])
 
     def test_what_could_not_be_seen_at_the_start_does_not_hold_the_session(self):
         self.issues[1]["state"] = {"name": "Done", "type": "completed"}       # 前からある食い違い: DEMO-2 は Done だが、受入は赤い
@@ -143,7 +145,7 @@ class SlowAcceptanceTest(unittest.TestCase):
         self.assertNotIn("DEMO-2 題", verdict["reason"])
 
     def test_when_main_moves_the_run_for_the_old_version_is_stopped(self):
-        self.slow("DEMO-3", False, body='echo $$ > "$PIDFILE"\nexec sleep 50')     # この版の実行は、自分では終わらない
+        self.slow("DEMO-3", False, body="echo $$ > {pid}\nexec sleep 50")     # この版の実行は、自分では終わらない
         self.w.commit("終わらない受入")
         self.assertIn(GOING, self.context())
         old = int(self.until(lambda: os.path.exists(self.pid) and open(self.pid).read().strip()))
@@ -155,7 +157,7 @@ class SlowAcceptanceTest(unittest.TestCase):
         self.until(lambda: not alive(old), 10)
 
     def test_a_timed_out_acceptance_takes_what_it_started_with_it(self):
-        self.slow("DEMO-1", True, body='sleep 50 &\necho $! > "$PIDFILE"\nwait')
+        self.slow("DEMO-1", True, body="sleep 50 &\necho $! > {pid}\nwait")
         rc, out = self.w.run("accept", env=self.env)                          # 1本ごとの上限は2秒
         self.assertEqual(rc, 1)
         self.assertIn("赤 DEMO-1", out)

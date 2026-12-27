@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""harness: 導出と門。標準ライブラリだけ。モデルを呼ばず、Linearには書かない。
+"""harness: 現在地の確認と統合の判定。標準ライブラリだけ。モデルを呼ばず、Linearには書かない。
 
   harness status              現在地を出す（セッション開始のフックが --hook を付けて呼ぶ）
   harness check               このセッションで生じた食い違いが残っていれば止める（停止のフックが --hook を付けて呼ぶ）
@@ -11,8 +11,8 @@
 
 入口。AGENTS.md か CLAUDE.md に置く。無いリポジトリでは、何も出さずに終わる。ブロックに書くのは、この5行だけ。
   ## 進め方
-  - 正本: <Linear Project のURL>
-  - Linearの叩き方: `<GraphQLのJSONを標準入力で受けて、応答のJSONを返すコマンド>`（無ければ環境変数 LINEAR_API_KEY）
+  - Linearプロジェクト: <Linear Project のURL>
+  - Linearの叩き方: `<GraphQLのJSONを標準入力で受けて、応答のJSONを返すコマンド>`（直接通信は LINEAR_READ_ONLY_API_KEY）
   - 受入: `<コマンド>`（行ごとに「緑 <Issue ID> 説明」か「赤 <Issue ID> 説明」を出す。ふつうは harness accept）
   - モジュール: <ディレクトリ> = <Milestone>、…、. = つなぎ
   - 確認が要る: <取り消しにくい操作>
@@ -31,7 +31,7 @@ Issue本文の受入。1行。
   受入（見直し）: <どのIssueの受入の抜け道を、別の文脈が挙げて直すか> <完了時に、リンクか commit>
 
 check --wellformed が見るもの。
-  入口の5行がある。受入コマンドが main の版で走る（自動の受入が1本も無ければ、行は出なくてよい）。Linearに届き、正本のProjectが引ける
+  入口の5行がある。受入コマンドが main の版で走る（自動の受入が1本も無ければ、行は出なくてよい）。Linearに届き、指定したProjectが引ける
   Todo・In Progress・Done のIssueに受入がある。自動なら所在があり、main の出力に行がある
   Todo の受入は赤（着手前から緑なら、何も確かめていない）。Canceled の受入は消してある
   自動の受入を持つ、開いているIssueは、受入（見直し）のIssueを待っている（Blocked by）
@@ -40,7 +40,11 @@ check --wellformed が見るもの。
   GitHub の remote があれば、CIに gate がある。受入（人）のIssueが1本ある
   commit されていない変更が無い。前線（Blocked by の無い、開いているIssue）がある
 """
+from contextlib import contextmanager
 import hashlib
+import http.client
+import selectors
+import stat
 import fcntl
 import signal
 import calendar
@@ -64,61 +68,149 @@ HOOKS = (".claude/settings.json", ".codex/hooks.json")
 OWN = re.compile(rf"^{ID}(?![0-9])")                # 受入のファイルと、それだけが読むものは、Issue ID で始まる
 
 
+MAX_OUTPUT = 8 * 1024 * 1024
+HOOK_DEADLINE = None
+COMPARISON_FAILED = "比較する版を取得できない。受入は未確認"
+DIFF_FAILED = "Git の差分を確認できない。受入は未確認"
+CHILD_ENV = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
+
+
+def child_env(*extra):
+    return {key: os.environ[key] for key in CHILD_ENV + extra if key in os.environ}
+
+
+def deadline_after(seconds):
+    deadline = time.monotonic() + seconds
+    return min(deadline, HOOK_DEADLINE) if HOOK_DEADLINE is not None else deadline
+
+
+class Expired(Exception):
+    pass
+
+
+def hook_timeout():
+    return max(1, min(285, TIMEOUT + 45, int(os.environ.get("HARNESS_HOOK_TIMEOUT", "285"))))
+
+
+def remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise Expired
+    return seconds
+
+
+@contextmanager
+def wall_clock(deadline):
+    # ソケットの待ち時間だけでは、少しずつ届く応答や名前解決を打ち切れない。
+    def expired(*_):
+        raise Expired
+    before = time.monotonic()
+    previous = signal.signal(signal.SIGALRM, expired)
+    outer = signal.getitimer(signal.ITIMER_REAL)[0]
+    try:
+        signal.setitimer(signal.ITIMER_REAL, remaining(deadline))
+        yield
+        remaining(deadline)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        if outer:
+            signal.setitimer(signal.ITIMER_REAL, max(.001, outer - (time.monotonic() - before)))
+
+
 def git(*args, cwd=None):
-    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, errors="replace")
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, errors="replace", env=child_env())
     return p.returncode, p.stdout.strip()
 
 
+class OutputLimit(Exception):
+    pass
+
+
 def sh(cmd, cwd, timeout, stdin=None, env=None, cascade=False):
-    p = subprocess.Popen(cmd, shell=True, cwd=cwd, stdin=subprocess.PIPE,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                         errors="replace", env=env, start_new_session=True)
-    def stop(sig=signal.SIGTERM):
+    # 入力待ちと標準出力・標準エラーの読み取りに同じ期限を使う。
+    end = deadline_after(timeout)
+    p = subprocess.Popen(cmd, shell=isinstance(cmd, str), cwd=cwd, stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=child_env() if env is None else env,
+                         start_new_session=True)
+
+    def stop(sig):
         try:
             os.killpg(p.pid, sig)
         except (ProcessLookupError, PermissionError):
             pass
-    def finish():
-        stop()
+
+    def finish(grace):
+        if grace:
+            stop(signal.SIGTERM)
+            try:
+                p.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                pass
+        stop(signal.SIGKILL)
         try:
-            p.communicate(timeout=2)
+            p.wait(timeout=.2)
         except subprocess.TimeoutExpired:
             pass
-        finally:
-            # shell が先に終わり、出力を閉じた子だけ残る場合も止める。
-            stop(signal.SIGKILL)
-            p.communicate()
+
     class Stopped(Exception):
         pass
+
     def abort(*_):
-        # communicate の途中から再び communicate を呼ばず、一度抜けて片づける。
         raise Stopped
+
     previous = signal.signal(signal.SIGTERM, abort)
     try:
-        out, err = p.communicate(stdin, timeout=timeout)
-        return p.returncode, out, err
+        buf = memoryview((stdin or "").encode())
+        out = bytearray()
+        err_size = 0
+        with selectors.DefaultSelector() as poll:
+            if buf:
+                poll.register(p.stdin, selectors.EVENT_WRITE)
+            else:
+                p.stdin.close()
+            for stream in (p.stdout, p.stderr):
+                poll.register(stream, selectors.EVENT_READ)
+            while poll.get_map():
+                for key, _ in poll.select(remaining(end)):
+                    if key.fileobj is p.stdin:
+                        try:
+                            buf = buf[os.write(key.fd, buf[:512]):]
+                        except BrokenPipeError:
+                            buf = b""
+                        if not buf:
+                            poll.unregister(p.stdin)
+                            p.stdin.close()
+                        continue
+                    chunk = os.read(key.fd, 65536)
+                    if not chunk:
+                        poll.unregister(key.fileobj)
+                    elif key.fileobj is p.stdout:
+                        out.extend(chunk)
+                    else:
+                        err_size += len(chunk)
+                    if max(len(out), err_size) > MAX_OUTPUT:
+                        raise OutputLimit
+        rc = p.wait(timeout=remaining(end))
+        return rc, out.decode("utf-8", "strict" if stdin is not None else "replace"), ""
     except Stopped:
-        if cascade:
-            finish()                         # 下位 harness が、その子を止め終わるのを待つ。
-        else:
-            stop(signal.SIGKILL)              # 単体の受入は即座に止め、外側と猶予が競合しない。
-            p.communicate()
+        finish(2 if cascade else 0)
         raise SystemExit(128 + signal.SIGTERM)
-    except subprocess.TimeoutExpired:
-        finish()
+    except (Expired, subprocess.TimeoutExpired):
+        finish(2 if cascade else .1)
         return None, "", f"{timeout} 秒で終わらなかった"
+    except BaseException:
+        finish(0)
+        raise
     finally:
         signal.signal(signal.SIGTERM, previous)
-
-
-def last_line(text):
-    lines = [x for x in text.strip().splitlines() if x.strip()]
-    return lines[-1].strip()[:200] if lines else ""
+        for stream in (p.stdin, p.stdout, p.stderr):
+            stream.close()
 
 
 # ---- 入口 ----
 
-KEYS = ("正本", "Linearの叩き方", "受入", "モジュール", "確認が要る")
+KEYS = ("Linearプロジェクト", "Linearの叩き方", "受入", "モジュール", "確認が要る")
 
 
 def parse_entry(text):
@@ -132,11 +224,14 @@ def parse_entry(text):
         if not line.strip():
             continue
         item = re.match(r"^-[ \t]+([^:：]+?)[ \t]*[:：][ \t]*(.+)$", line)
-        if item and item.group(1) in KEYS and item.group(1) not in entry:
-            entry[item.group(1)] = item.group(2).strip()
+        key = item.group(1) if item else None
+        if key == "\u6b63\u672c":   # 旧形式の入口を含む過去の版とも比較する。
+            key = KEYS[0]
+        if key in KEYS and key not in entry:
+            entry[key] = item.group(2).strip()
         else:
             extra.append(line.strip())
-    if not entry.get("正本"):
+    if not entry.get("Linearプロジェクト"):
         return None
     entry["_extra"] = extra
     return entry
@@ -150,6 +245,7 @@ def read_entry(root):
         except OSError:
             continue
         if entry:
+            entry["_root"] = root
             return entry
     return None
 
@@ -157,6 +253,14 @@ def read_entry(root):
 def quoted(value):
     m = re.search(r"`([^`]+)`", value or "")
     return m.group(1).strip() if m else None
+
+
+def safe_external_dir(path):
+    try:
+        info = os.lstat(path)
+        return stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o022
+    except OSError:
+        return False
 
 
 class Repo:
@@ -184,11 +288,11 @@ class Repo:
             sandbox = any(k in os.environ for k in ("CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED"))
             for home in (self.outside if sandbox else [self.inside] + self.outside):
                 try:
-                    os.makedirs(home, exist_ok=True)
-                    probe = os.path.join(home, f".probe-{os.getpid()}")
-                    with open(probe, "w"):
+                    os.makedirs(home, mode=0o700, exist_ok=True)
+                    if home != self.inside and not safe_external_dir(home):
+                        continue
+                    with tempfile.NamedTemporaryFile(dir=home):
                         pass
-                    os.remove(probe)
                     self._store = home
                     tree = os.path.join(home, "tree")
                     if os.path.isfile(os.path.join(tree, ".git")):      # 前の版が置いた git worktree。登録ごと片づける
@@ -202,7 +306,7 @@ class Repo:
 
     def places(self):
         """読む置き場。.git 内に書けるプロセスは、外から置かれた記録を信じない。"""
-        return [self.inside] if self.store == self.inside else [self.inside] + self.outside
+        return [self.inside] if self.store == self.inside else [self.inside] + [h for h in self.outside if safe_external_dir(h)]
 
     def sessions(self):
         """フックのあるセッションが、信頼できる置き場に残した記録。"""
@@ -216,7 +320,8 @@ class Repo:
         return found
 
     def rev(self, ref):
-        return git("rev-parse", "--verify", "-q", ref + "^{commit}", cwd=self.root)[1]
+        rc, result = git("rev-parse", "--verify", "-q", "--end-of-options", ref + "^{commit}", cwd=self.root)
+        return result if not rc and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", result) else ""
 
     def _main(self):
         name = git("symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD", cwd=self.root)[1]
@@ -231,8 +336,11 @@ class Repo:
 
     def loose(self):
         # -z は空白・日本語・改行を含むパスもそのまま返す。改名は削除と追加として両パスを見る。
-        parts = subprocess.run(["git", "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"],
-                               cwd=self.root, capture_output=True, text=True, errors="replace").stdout.split("\0")
+        status = subprocess.run(["git", "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"],
+                               cwd=self.root, capture_output=True, text=True, errors="replace", env=child_env())
+        if status.returncode:
+            return None
+        parts = status.stdout.split("\0")
         return sorted({row[3:] for row in parts if len(row) >= 4})
 
 
@@ -247,93 +355,187 @@ class Unreachable(Exception):
     pass
 
 
-def linear(entry, query, variables):
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def linear(entry, query, variables, deadline):
+    if query not in (PROJECT_Q, ISSUES_Q, RELATIONS_Q):
+        raise Unreachable("登録されていない問い合わせ")
     payload = json.dumps({"query": query, "variables": variables})
     cmd = quoted(entry.get("Linearの叩き方"))
     try:
         if cmd:
-            rc, out, err = sh(cmd, None, 60, stdin=payload)
+            rc, out, _ = sh(cmd, entry.get("_root"), remaining(deadline), stdin=payload)
+            if rc is None:
+                raise Expired
             if rc != 0:
-                raise Unreachable(last_line(err) or last_line(out) or "コマンドが失敗した")
-            data = json.loads(out)
-        elif os.environ.get("LINEAR_API_KEY"):
-            req = urllib.request.Request(
-                "https://api.linear.app/graphql", data=payload.encode("utf-8"),
-                headers={"Authorization": os.environ["LINEAR_API_KEY"], "Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=60) as r:
-                data = json.load(r)
+                raise Unreachable(f"Linear コマンドが失敗した（終了コード {rc}）")
+        elif os.environ.get("LINEAR_READ_ONLY_API_KEY"):
+            with wall_clock(deadline):
+                req = urllib.request.Request(
+                    "https://api.linear.app/graphql", data=payload.encode(),
+                    headers={"Authorization": os.environ["LINEAR_READ_ONLY_API_KEY"], "Content-Type": "application/json"})
+                opener = urllib.request.build_opener(NoRedirect(), urllib.request.ProxyHandler({}))
+                with opener.open(req, timeout=remaining(deadline)) as response:
+                    raw = response.read(MAX_OUTPUT + 1)
+                    if len(raw) > MAX_OUTPUT:
+                        raise OutputLimit
+                    out = raw.decode("utf-8")
         else:
             raise Unreachable("入口の「Linearの叩き方」に、GraphQLのJSONを標準入力で受けるコマンドを `…` で書く"
-                              "（または LINEAR_API_KEY を渡す）")
-    except (OSError, ValueError) as e:
-        raise Unreachable(str(e)[:200]) from None
-    if not isinstance(data, dict) or data.get("errors") or not data.get("data"):
+                              "（または LINEAR_READ_ONLY_API_KEY を渡す）")
+        data = json.loads(out)
+        remaining(deadline)
+    except (Expired, TimeoutError):
+        raise Unreachable("Linear の確認が時間切れになった") from None
+    except OutputLimit:
+        raise Unreachable("Linear の応答が大きすぎる") from None
+    except (OSError, ValueError, RecursionError, http.client.HTTPException):
+        raise Unreachable("Linearがエラーを返した") from None
+    if (not isinstance(data, dict) or data.get("errors") not in (None, [])
+            or not isinstance(data.get("data"), dict) or not data["data"]):
         raise Unreachable("Linearがエラーを返した")
     return data["data"]
 
 
-PROJECT_Q = "query($id:String!){project(id:$id){id name status{type name} projectMilestones{nodes{name}}}}"
+PROJECT_Q = "query($id:String!,$after:String){project(id:$id){id name status{type name} projectMilestones(first:100,after:$after){nodes{name} pageInfo{hasNextPage endCursor}}}}"
 ISSUES_Q = """query($id:ID!,$after:String){issues(filter:{project:{id:{eq:$id}}},includeArchived:true,first:100,after:$after){
 nodes{identifier title description archivedAt completedAt state{name type} projectMilestone{name}
-inverseRelations(first:30){nodes{type issue{identifier state{type}}}}}
+inverseRelations(first:30){nodes{type issue{identifier state{type}}} pageInfo{hasNextPage endCursor}}}
 pageInfo{hasNextPage endCursor}}}"""
+RELATIONS_Q = "query($id:String!,$after:String!){issue(id:$id){identifier inverseRelations(first:100,after:$after){nodes{type issue{identifier state{type}}} pageInfo{hasNextPage endCursor}}}}"
+
+
+def page_nodes(page, next_page):
+    """一覧ごとに取得位置を記録する。途中で失敗したら、それまでの結果も使わない。"""
+    cursors = set()
+    while True:
+        nodes, info = page["nodes"], page["pageInfo"]
+        more, end = info["hasNextPage"], info["endCursor"]
+        if not isinstance(nodes, list) or not isinstance(more, bool):
+            raise ValueError
+        if end is not None and (not isinstance(end, str) or not end.strip()):
+            raise ValueError
+        if not nodes and (more or cursors):
+            raise ValueError
+        if more and (not end or end in cursors):
+            raise ValueError
+        yield from nodes
+        if not more:
+            return
+        cursors.add(end)
+        page = next_page(end)
 
 
 def fetch(entry):
-    m = re.search(r"/project/([^/?#\s)>]+)", entry["正本"])
+    m = re.search(r"/project/([^/?#\s)>]+)", entry["Linearプロジェクト"])
     if not m:
-        raise Unreachable("入口の「正本」がLinearのProjectのURLではない")
-    project = linear(entry, PROJECT_Q, {"id": m.group(1).rsplit("-", 1)[-1]}).get("project")
-    if not project:
-        raise Unreachable("入口の「正本」のProjectが引けない")
-    issues, after = [], None
-    while True:
-        page = linear(entry, ISSUES_Q, {"id": project["id"], "after": after})["issues"]
-        for n in page["nodes"]:
-            decl = DECL.search(n.get("description") or "")
+        raise Unreachable("入口の「Linearプロジェクト」がLinearのProjectのURLではない")
+    slug = m.group(1).rsplit("-", 1)[-1]
+    deadline = deadline_after(60)
+    requests = 0
+
+    def request(query, ident, after):
+        nonlocal requests
+        requests += 1
+        if requests > 1000 or not ident or len(ident) > 4096 or (after is not None and len(after) > 4096):
+            raise ValueError
+        return linear(entry, query, {"id": ident, "after": after}, deadline)
+
+    def text(value):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError
+        return value
+
+    def project_page(after):
+        p = request(PROJECT_Q, slug, after)["project"]
+        if p is None:
+            raise Unreachable("入口の「Linearプロジェクト」のProjectが引けない")
+        text(p["status"]["name"])
+        return (text(p["id"]), text(p["name"]), text(p["status"]["type"])), p["projectMilestones"]
+
+    def more_milestones(after):
+        current, page = project_page(after)
+        if current != project:
+            raise ValueError
+        return page
+
+    def issue_page(after):
+        return request(ISSUES_Q, project_id, after)["issues"]
+
+    def more_relations(after):
+        current = request(RELATIONS_Q, ident, after)["issue"]
+        if current["identifier"] != ident:
+            raise ValueError
+        return current["inverseRelations"]
+
+    try:
+        project, first = project_page(None)
+        project_id, name, status = project
+        milestones = [text(n["name"]) for n in page_nodes(first, more_milestones)]
+        issues, seen = [], set()
+        for n in page_nodes(issue_page(None), issue_page):
+            ident = text(n["identifier"])
+            if ident in seen or (n["description"] is not None and not isinstance(n["description"], str)):
+                raise ValueError
+            seen.add(ident)
+            for key in ("archivedAt", "completedAt"):
+                if n[key] is not None:
+                    text(n[key])
+            milestone = n["projectMilestone"]
+            decl = DECL.search(n["description"] or "")
+            waits, waited = [], []
+            for rel in page_nodes(n["inverseRelations"], more_relations):
+                other = text(rel["issue"]["identifier"])
+                state = text(rel["issue"]["state"]["type"])
+                if text(rel["type"]) == "blocks":
+                    if state in OPEN:
+                        waits.append(other)
+                    if state != "canceled":
+                        waited.append(other)
             issues.append({
-                "id": n["identifier"], "title": n["title"], "state": n["state"]["name"],
-                "type": n["state"]["type"], "archived": bool(n.get("archivedAt")), "done_at": n.get("completedAt"),
-                "milestone": (n.get("projectMilestone") or {}).get("name"),
+                "id": ident, "title": text(n["title"]), "state": text(n["state"]["name"]),
+                "type": text(n["state"]["type"]), "archived": bool(n["archivedAt"]), "done_at": n["completedAt"],
+                "milestone": text(milestone["name"]) if milestone is not None else None,
                 "kind": decl.group(1) if decl else None, "decl": decl.group(2) if decl else "",
-                "waits": sorted(r["issue"]["identifier"] for r in n["inverseRelations"]["nodes"]
-                                if r["type"] == "blocks" and r["issue"]["state"]["type"] in OPEN),
-                "waited": [r["issue"]["identifier"] for r in n["inverseRelations"]["nodes"]
-                           if r["type"] == "blocks" and r["issue"]["state"]["type"] != "canceled"],
+                "waits": sorted(waits), "waited": waited,
             })
-        if not page["pageInfo"]["hasNextPage"]:
-            break
-        after = page["pageInfo"]["endCursor"]
-    return {"name": project["name"], "status": project["status"]["type"],
-            "milestones": [x["name"] for x in project["projectMilestones"]["nodes"]]}, issues
+        remaining(deadline)
+    except Expired:
+        raise Unreachable("Linear の確認が時間切れになった") from None
+    except (KeyError, TypeError, ValueError):
+        raise Unreachable("Linearがエラーを返した") from None
+    return {"name": name, "status": status, "milestones": milestones}, issues
 
 
 # ---- 受入 ----
 
 def parse_lines(out):
-    """「緑／赤 Issue ID 説明」の行を拾う。赤い行のすぐ下の字下げされた行は、その受入が出した末尾として持つ。"""
-    results, last = {}, None
+    """結果の行だけを記録する。受入が出したエラー原文を保存しない。"""
+    results = {}
     for line in out.splitlines():
         m = LINE.match(line)
         if m:
             ok = m.group(1).lower() in ("緑", "green")
             old = results.get(m.group(2))
-            last = results[m.group(2)] = {"ok": ok and (old["ok"] if old else True),
-                                          "text": (old or {}).get("text") or m.group(3).strip(),
-                                          "tail": (old or {}).get("tail", [])}
-        elif last is not None and not last["ok"] and line.startswith("    ") and len(last["tail"]) < 15:
-            last["tail"].append(line.strip()[:300])
-        else:
-            last = None
+            results[m.group(2)] = {"ok": ok and (old["ok"] if old else True),
+                                   "text": (old or {}).get("text") or m.group(3).strip()}
     return results
 
 
 def acceptance_command(repo, sha):
-    entry = None
-    for name in ("AGENTS.md", "CLAUDE.md"):
+    rc, names = repo.git("ls-tree", "--name-only", sha, "--", "AGENTS.md", "CLAUDE.md")
+    if rc:
+        raise OSError
+    for name in names.splitlines():
         rc, text = repo.git("show", f"{sha}:{name}")
-        entry = entry or (parse_entry(text) if rc == 0 else None)
-    return entry and (quoted(entry.get("受入")) or re.split(r"[（(]", entry.get("受入", ""), maxsplit=1)[0].strip())
+        if rc:
+            raise OSError
+        entry = parse_entry(text)
+        if entry:
+            return quoted(entry.get("受入")) or re.split(r"[（(]", entry.get("受入", ""), maxsplit=1)[0].strip()
 
 
 def accept_run(repo, sha, command=None, tree=None):
@@ -356,17 +558,19 @@ def accept_run(repo, sha, command=None, tree=None):
     if rc is None:
         return {"error": "受入が " + err}
     results = parse_lines(out)
-    if not results and rc != 0:
-        return {"error": "受入コマンドの出力に「緑／赤 Issue ID」の行が無い" + ("（" + last_line(err) + "）" if last_line(err) else ""), "absent": True}
+    if rc != 0 and (rc != 1 or not any(not r["ok"] for r in results.values())):
+        return {"error": f"受入コマンドが失敗した（終了コード {rc}）"}
     return {"results": results}
 
 
 def accept_at(repo, sha, fresh=False, wait=None):
     """同じ版の実行を共有する。フックだけは待つ時間を限る。"""
+    global HOOK_DEADLINE
+    end = deadline_after(wait) if wait is not None else HOOK_DEADLINE
     def left():
         for home in repo.places():
             hit = load(os.path.join(home, "accept", sha + ".json"))
-            if isinstance(hit, dict) and ("results" in hit or hit.get("absent")):
+            if isinstance(hit, dict) and isinstance(hit.get("results"), dict):
                 return hit
     # 実装前の版と gate が見る版も、実行中の印は同じ SHA で共有する。
     # main 以外は一時クローンを使い、main の移動で止める対象から外す。
@@ -382,7 +586,14 @@ def accept_at(repo, sha, fresh=False, wait=None):
     # 置き場自体をロックする。終わった印のファイルは残さない。
     lock = os.open(folder, os.O_RDONLY)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if end is not None and time.monotonic() >= end:
+                    return {"pending": True}
+                time.sleep(.02)
         def active(path):
             try:
                 mark = open(path, "r+")
@@ -458,6 +669,8 @@ def accept_at(repo, sha, fresh=False, wait=None):
             observer = open(running)         # 消されたあとも、この実行の結果だけを読める。
             pid = os.fork()
             if pid == 0:
+                # フックの待機期限は親だけに適用する。受入は別の上限まで継続する。
+                HOOK_DEADLINE = None
                 observer.close()
                 run = {"pid": os.getpid(), "isolated": isolated}
                 json.dump(run, mark)
@@ -475,12 +688,10 @@ def accept_at(repo, sha, fresh=False, wait=None):
                                 result = accept_run(repo, sha, tree=tree)
                         else:
                             result = accept_run(repo, sha)
-                    except Exception as e:
-                        result = {"error": "受入の実行に失敗した: " + str(e)}
-                    if "results" in result or result.get("absent"):
-                        temporary = cache + f".{os.getpid()}.tmp"
-                        save(temporary, result)
-                        os.replace(temporary, cache)
+                    except Exception:
+                        result = {"error": "受入の実行に失敗した"}
+                    if "results" in result:
+                        save(cache, result)
                     mark.seek(0)
                     mark.truncate()
                     json.dump({**run, "result": result}, mark)
@@ -492,7 +703,6 @@ def accept_at(repo, sha, fresh=False, wait=None):
             mark.close()
     finally:
         os.close(lock)
-    end = time.monotonic() + wait if wait is not None else None
     try:
         while True:
             if observer:
@@ -517,34 +727,50 @@ def accept_at(repo, sha, fresh=False, wait=None):
 
 
 def acceptance_env():
-    return {k: v for k, v in os.environ.items() if k not in ("LINEAR_API_KEY", "HARNESS_ROOT")}
+    return child_env("HARNESS_TIMEOUT", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED")
 
 
 def cmd_accept():
-    names = sorted(os.listdir("accept")) if os.path.isdir("accept") else []
-    red = False
+    try:
+        names = sorted(os.listdir("accept"))
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        print("accept/ を読めない", file=sys.stderr)
+        return 1
+    result = 0
     for name in names:
         path = os.path.join("accept", name)
         m = re.match(rf"({ID})(?![0-9])", name)
-        if not m or not os.path.isfile(path) or not os.access(path, os.X_OK):
+        if not m or os.path.isdir(path):
             continue
         title = ""
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f.readlines()[:10]:
+        try:
+            if not os.path.isfile(path):
+                raise OSError
+            with open(path, encoding="utf-8", errors="replace") as f:
+                header = f.read(4096)
+            if not os.access(path, os.X_OK) and not header.startswith("#!"):
+                continue  # 同じ Issue の見本データ
+            for line in header.splitlines()[:10]:
                 t = re.match(r"\s*(?:#|//|--)\s?(?!!)(.+)", line)
                 if t:
                     title = t.group(1).strip()
                     break
-        rc, out, err = sh("exec ./" + path, ".", TIMEOUT, env=acceptance_env())
+            rc, _, err = sh(["./" + path], ".", TIMEOUT, env=acceptance_env())
+        except (OSError, OutputLimit):
+            print("赤", m.group(1), title)
+            print("    受入を実行できない")
+            result = 2
+            continue
         print(("緑" if rc == 0 else "赤"), m.group(1), title)
         if rc != 0:
-            red = True
-            for line in (out + err).strip().splitlines()[-15:]:
-                print("    " + line)
-    return 1 if red else 0
+            result = max(result, 1)
+            print("    " + (err if rc is None else f"終了コード {rc}"))
+    return result
 
 
-# ---- 導出 ----
+# ---- 現在地の確認 ----
 
 def work(repo, ident):
     """Issue の仕事が git のどこにあるか。(main の外にあるか, どこかにあるか, 説明)"""
@@ -562,13 +788,16 @@ def work(repo, ident):
 
 
 def scope_problems(repo, table, known):
-    """手元とリモート追跡で同じ越境があっても、Issue とパスの組ごとに1回だけ名指しする。"""
+    """手元とリモート追跡で同じ担当外の変更があっても、Issue とパスの組ごとに1回だけ名指しする。"""
     owners = {os.path.normpath(folder): name for name, folder in table.items() if folder}
     owners.pop(".", None)
     if not repo.sha or len(owners) < 2:
         return
-    refs = repo.git("for-each-ref", "--no-merged=" + repo.sha, "--format=%(objectname) %(refname)",
-                    "refs/heads", "refs/remotes")[1]
+    rc, refs = repo.git("for-each-ref", "--no-merged=" + repo.sha, "--format=%(objectname) %(refname)",
+                        "refs/heads", "refs/remotes")
+    if rc:
+        yield "diff", DIFF_FAILED
+        return
     if not refs:
         return
     tips = {}
@@ -582,10 +811,11 @@ def scope_problems(repo, table, known):
 
     seen = set()
     for tip, issues in tips.items():
-        # テキストモードでは改行の違いや UTF-8 で読めない名前が潰れ、新しい越境を見落とす。
+        # テキストモードでは改行の違いや UTF-8 で読めない名前が潰れ、新しい担当外の変更を見落とす。
         diff = subprocess.run(["git", "diff", "--no-renames", "--name-only", "-z", f"{repo.sha}...{tip}", "--"],
-                              cwd=repo.root, capture_output=True)
+                              cwd=repo.root, capture_output=True, env=child_env())
         if diff.returncode:
+            yield "diff", DIFF_FAILED
             continue
         for raw in diff.stdout.split(b"\0"):
             path = os.fsdecode(raw)
@@ -632,7 +862,10 @@ def derive(repo, entry, fresh=False, wait=None):
         if not folder or not OWN.match(name):
             return []
         if (folder, sha) not in moved:
-            names = repo.git("-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", sha, repo.sha, "--", folder)[1]
+            rc, names = repo.git("-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", sha, repo.sha, "--", folder)
+            if rc:
+                P("diff", DIFF_FAILED)
+                return []
             moved[(folder, sha)] = [n for n in names.splitlines()
                                     if not any(OWN.match(part) for part in n[len(folder) + 1:].split("/"))]
         return moved[(folder, sha)]
@@ -707,17 +940,28 @@ def derive(repo, entry, fresh=False, wait=None):
         P("orphan:" + ident, f"{ident} 受入の出力にあるが、このProjectにIssueが無い")
 
     # commit されていない変更は、どこにも書き戻されていない現実
-    loose = d["loose"] = repo.loose()
+    loose = repo.loose()
+    if loose is None:
+        P("diff", DIFF_FAILED)
+    d["loose"] = loose or []
     if loose:
         P("dirty", f"commit されていない変更が {len(loose)} 件ある（{'、'.join(loose[:3])}{' ほか' if len(loose) > 3 else ''}）。"
           "commit するか、捨てる（Issueの仕事なら、メッセージに Issue ID を入れる）")
 
     # このブランチ・作業ツリーが、main にある受入を変えていないか
-    base = repo.git("merge-base", "HEAD", repo.sha)[1] if repo.head and repo.sha else ""
+    base = ""
+    if repo.head and repo.sha:
+        rc, base = repo.git("merge-base", "HEAD", repo.sha)
+        if rc or not base:
+            P("diff", DIFF_FAILED)
+            base = ""
     if base and anchors:
         folders = {os.path.dirname(p) for _, p in anchors if os.path.dirname(p) and OWN.match(os.path.basename(p))}
-        changed = repo.git("-c", "core.quotepath=false", "diff", "--no-renames", "--name-status", base, "--",
-                           *sorted({p for _, p in anchors} | folders))[1]
+        rc, changed = repo.git("-c", "core.quotepath=false", "diff", "--no-renames", "--name-status", base, "--",
+                               *sorted({p for _, p in anchors} | folders))
+        if rc:
+            P("diff", DIFF_FAILED)
+            changed = ""
         for line in changed.splitlines():
             status, _, name = line.partition("\t")
             mine = [ident for ident, path in anchors if name == path or name.startswith(path + "/")]
@@ -750,7 +994,7 @@ def derive(repo, entry, fresh=False, wait=None):
     if project["status"] == "completed":
         if opened or (results is not None and not green):
             P("project", "Project は完了になっているが、" + ("開いているIssueがある" if opened else "受入が落ちている"))
-    elif project["status"] != "canceled" and issues and not opened and green:
+    elif project["status"] != "canceled" and issues and not opened and green and not d["problems"]:
         P("project", "開いているIssueが無く、受入が全部緑。Project を完了にする")
     return d
 
@@ -762,7 +1006,7 @@ def linear_hint(message):
 
 
 def render(repo, entry, d):
-    out = [f"現在地（導出 {repo.main or '?'}@{repo.sha[:7]}）"]
+    out = [f"現在地（基準 {repo.main or '?'}@{repo.sha[:7]}）"]
     if repo.head and repo.head != repo.sha:
         name = repo.git("rev-parse", "--abbrev-ref", "HEAD")[1]
         ahead = repo.git("rev-list", "--count", f"{repo.sha}..HEAD")[1]
@@ -779,7 +1023,7 @@ def render(repo, entry, d):
         todo = [k for k, r in results.items() if not r["ok"] and k not in red]
         out.append(f"受入  緑 {sum(r['ok'] for r in results.values())} ／ 赤 {len(red)} ／ 未実装 {len(todo)}")
     if d["linear"]:
-        out.append(linear_hint("Linear  届かない: " + d["linear"]) + "（Linearの状態は確かめていない）")
+        out.append(linear_hint("Linear  届かない: " + d["linear"] + "（未確認）"))
     else:
         def row(i):
             extra = [i["state"]] + ([i["where"]] if i.get("where") else [])
@@ -801,7 +1045,7 @@ def render(repo, entry, d):
             out.append("食い違い")
             out += ["  " + text for _, text in d["problems"]]
             out.append("  直し方は " + guide(repo) + " の「引き直す」")
-        elif not d.get("before_pending"):
+        elif results is not None and not d.get("before_pending"):
             out.append("食い違い  なし")
     if entry.get("確認が要る"):
         out.append("確認が要る  " + entry["確認が要る"])
@@ -820,11 +1064,13 @@ def hook_input(argv):
     """フックから呼ばれたとき（--hook）だけ標準入力を読む。手で走らせたときは読まない。"""
     if "--hook" not in argv:
         return {}
-    try:
-        data = json.loads(sys.stdin.read() or "{}")
-        return data if isinstance(data, dict) else {}
-    except ValueError:
-        return {}
+    raw = sys.stdin.buffer.read(MAX_OUTPUT + 1)
+    if len(raw) > MAX_OUTPUT:
+        raise ValueError
+    data = json.loads(raw or "{}")
+    if not isinstance(data, dict):
+        raise ValueError
+    return data
 
 
 def session_file(repo, hook):
@@ -841,9 +1087,16 @@ def load(path):
 
 
 def save(path, data):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
+    folder = os.path.dirname(path)
+    os.makedirs(folder, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=folder, mode="w", encoding="utf-8", delete=False) as f:
+        try:
+            json.dump(data, f, ensure_ascii=False)
+            f.close()
+            os.replace(f.name, path)
+        finally:
+            if os.path.exists(f.name):
+                os.unlink(f.name)
 
 
 def result_problem(issue, results):
@@ -942,6 +1195,7 @@ def green_before(repo, d, deadline):
         return
     rc, log = repo.git("log", "--first-parent", "--reverse", "--no-show-signature", "-z", "--format=%P%x00%B", repo.sha)
     if rc:
+        d["problems"].append(("diff", DIFF_FAILED))
         return
     fields = iter(log.split("\0"))
     versions = {}
@@ -958,7 +1212,7 @@ def green_before(repo, d, deadline):
     for sha, ids in versions.items():
         wait = None if deadline is None else max(0, deadline - time.monotonic())
         acc = accept_at(repo, sha, wait=wait)
-        if acc.get("pending"):
+        if acc.get("pending") or (acc.get("error") and not acc.get("absent")):
             d["before_pending"] += 1
             continue
         results = acc.get("results", {})
@@ -970,7 +1224,7 @@ def green_before(repo, d, deadline):
 
 def cmd_status(repo, entry, hook, fresh):
     wait = TIMEOUT if hook.get("hook_event_name") else None
-    deadline = time.monotonic() + wait if wait is not None else None
+    deadline = deadline_after(wait) if wait is not None else None
     d = derive(repo, entry, fresh, wait)
     green_before(repo, d, deadline)
     text = render(repo, entry, d)
@@ -997,10 +1251,10 @@ def cmd_check(repo, entry, hook):
     as_hook = bool(hook.get("hook_event_name"))
     if d["linear"]:
         if as_hook:
-            print(json.dumps({"systemMessage": linear_hint("harness: Linearに届かないので、状態を確かめずに通した（" + d["linear"] + "）")},
+            print(json.dumps({"systemMessage": linear_hint("harness: Linearに届かないので、状態を確かめずに通した（" + d["linear"] + "）（未確認）")},
                              ensure_ascii=False))
         else:
-            print(linear_hint("Linearに届かない: " + d["linear"]))
+            print(linear_hint("Linearに届かない: " + d["linear"] + "（未確認）"))
         return 0
     path = session_file(repo, hook)
     if as_hook and not path:
@@ -1060,13 +1314,13 @@ def own_hook(command, sub):
 
 
 def wellformed_faults(repo, entry, d):
-    faults = [f"入口に「{k}」が無い" for k in ("正本", "Linearの叩き方", "受入", "モジュール", "確認が要る") if not entry.get(k)]
+    faults = [f"入口に「{k}」が無い" for k in ("Linearプロジェクト", "Linearの叩き方", "受入", "モジュール", "確認が要る") if not entry.get(k)]
     if d.get("accept_pending"):
         faults.append("受入を走らせ続けている。結果が出てから建て終わりを判定する")
     if d["accept_error"]:
         faults.append("受入を走らせられない: " + d["accept_error"])
     if d["linear"]:
-        faults.append(linear_hint("Linearに届かない: " + d["linear"]))
+        faults.append(linear_hint("Linearに届かない: " + d["linear"] + "（未確認）"))
     faults += [text for _, text in d["problems"]]
     if d["issues"] is not None and not d["front"] and not d["waiting"]:
         faults.append("前線が無い（受入を持つ、開いているIssueが無い）")
@@ -1129,16 +1383,21 @@ def cmd_wellformed(repo, entry):
 
 def cmd_gate(repo, base):
     """緑だった受入が、赤になるか消えるなら通さない。"""
-    if not repo.head:
-        return 0
-    if base and re.fullmatch(r"0+", base):
-        base = ""
-    start = repo.git("merge-base", base or repo.sha or "HEAD", "HEAD")[1] if (base or repo.sha) else ""
-    if start == repo.head:
+    initial = bool(base and re.fullmatch(r"0{40}(?:0{24})?", base))
+    target = (repo.sha or repo.head) if initial else (repo.rev(base) if base else repo.sha)
+    rc, start = repo.git("merge-base", target, "HEAD") if target and repo.head else (1, "")
+    if not rc and start and start == repo.head:
         start = repo.rev("HEAD~1")
-    baseline = accept_at(repo, start) if start else {"absent": True, "error": "基準の版が無い"}
-    if baseline.get("error") and not baseline.get("absent"):
-        print("基準の版の受入を走らせられなかった: " + baseline["error"])
+        if (not start and repo.git("rev-parse", "--is-shallow-repository") == (0, "false")
+                and repo.git("rev-list", "--parents", "-n1", "HEAD") == (0, repo.head)):
+            print("初回のため比較する版が無い")
+            return 0
+    if rc or not start:
+        print(COMPARISON_FAILED)
+        return 1
+    baseline = accept_at(repo, start)
+    if not baseline.get("absent") and (baseline.get("error") or "results" not in baseline):
+        print("基準の版の受入を走らせられなかった: " + baseline.get("error", "未確認"))
         return 1
     before = baseline.get("results")
     if not before:
@@ -1148,8 +1407,6 @@ def cmd_gate(repo, base):
     current = acceptance_command(repo, repo.head)
     if command != current:
         print("入口の受入コマンドが、基準の版と違う")
-        print("  基準: " + (command or "（無し）"))
-        print("  この版: " + (current or "（無し）"))
         if not repo.store:
             print("基準の版の受入コマンドで、この版を走らせられなかった: 受入を走らせる場所が無い")
             return 1
@@ -1161,18 +1418,17 @@ def cmd_gate(repo, base):
             return 1
     else:
         after = accept_at(repo, repo.head, fresh=True)
-    now = after.get("results") or {}
+    if after.get("error") or not isinstance(after.get("results"), dict):
+        print("受入を走らせられなかった: " + after.get("error", "未確認"))
+        return 1
+    now = after["results"]
     broken = [k for k, r in before.items() if r["ok"] and not (now.get(k) or {}).get("ok")]
     for k in sorted(broken):
         print(f"{k} {before[k]['text']} … 緑だった受入が" + ("赤になった" if k in now else "消えた"))
-    if after.get("error"):
-        print("受入を走らせられなかった: " + after["error"])
     red = sorted(k for k, r in now.items() if not r["ok"])
     print(f"この版の受入  緑 {len(now) - len(red)} ／ 赤 {len(red)}" + ("（" + "、".join(red) + "）" if red else ""))
     for k in red:
         print(f"  赤 {k} {now[k]['text']}")
-        for line in now[k].get("tail", []):
-            print("      " + line)
     if broken:
         return 1
     print(f"緑だった受入 {sum(r['ok'] for r in before.values())} 本は緑のまま")
@@ -1245,19 +1501,29 @@ def main(argv):
         print(__doc__.strip())
         return 0 if sub in ("", "-h", "--help") else 2
     repo = find_repo()
+    if sub == "gate":
+        if repo:
+            try:
+                return cmd_gate(repo, argv[1] if len(argv) > 1 else "")
+            except (OSError, OutputLimit):
+                pass
+        print(COMPARISON_FAILED)
+        return 1
     if not repo:
         return 0
-    if sub == "gate":
-        return cmd_gate(repo, argv[1] if len(argv) > 1 else "")
     if sub == "setup":
         return cmd_setup(repo)
     entry = read_entry(repo.root)
     if sub == "check" and "--wellformed" in argv:
         if not entry:
-            print("まだ整っていない\n  入口が無い（AGENTS.md に「## 進め方」と「- 正本: <ProjectのURL>」）")
+            print("まだ整っていない\n  入口が無い（AGENTS.md に「## 進め方」と「- Linearプロジェクト: <ProjectのURL>」）")
             return 1
         return cmd_wellformed(repo, entry)
-    hook = hook_input(argv)
+    try:
+        hook = hook_input(argv)
+    except (ValueError, RecursionError, OSError, Expired):
+        print(json.dumps({"systemMessage": "harness: フックの入力を読めないため未確認"}, ensure_ascii=False))
+        return 0
     if not entry:
         if sub == "status" and hook.get("hook_event_name") == "SessionStart":
             path = session_file(repo, hook)
@@ -1272,6 +1538,13 @@ def main(argv):
 
 if __name__ == "__main__":
     try:
+        if "--hook" in sys.argv:
+            HOOK_DEADLINE = deadline_after(hook_timeout())
+            with wall_clock(HOOK_DEADLINE + .5):  # 時間切れの理由を返すための猶予
+                sys.exit(main(sys.argv[1:]))
         sys.exit(main(sys.argv[1:]))
+    except Expired:
+        print(json.dumps({"systemMessage": "harness: 制限時間内に確認できなかった（未確認）"}, ensure_ascii=False))
+        sys.exit(1 if "--wellformed" in sys.argv else 0)
     except BrokenPipeError:
         sys.exit(0)

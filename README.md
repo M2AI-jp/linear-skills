@@ -5,7 +5,7 @@
 配布物は2つ。
 
 - [skills/linear-workflow/SKILL.md](skills/linear-workflow/SKILL.md): 建てる・引き直すの手順。判断が要るところ
-- `skills/linear-workflow/harness`: 導出と門。Python 3 の標準ライブラリだけで動く。モデルを呼ばず、Linearには書かない
+- `skills/linear-workflow/harness`: 現在地の確認と統合の判定。Python 3 の標準ライブラリだけで動く。モデルを呼ばず、Linearには書かない
 
 `experiments/` は実験の記録で、配布物ではない。導入先では使わない。
 
@@ -21,13 +21,25 @@
 
 GitHub に置くなら、`harness setup` が作った CI の検査（`gate`）を、人が main の必須チェックにする。必須チェックにしなければ、緑だった受入を赤にする変更も、赤いままマージできる。
 
-`harness` がLinearを読む手段は2つ。入口の「Linearの叩き方」に書いたコマンド（GraphQLのJSONを標準入力で受けて、応答のJSONを返すもの）か、環境変数 `LINEAR_API_KEY`。
+### Linear の読み取り専用設定
 
-curl がある環境では、入口の「Linearの叩き方」に次のコマンドを書ける。環境変数 `LINEAR_API_KEY` に鍵を設定しておくと、標準入力のJSONをPOSTし、応答のJSONを返す。
+Linear で対象チームの読み取り権限だけを持つ鍵を用意します。状態の更新には、利用者が許可した別の接続を使います。読み取り用の鍵がない場合、更新用の鍵には切り替わりません。
+
+このリポジトリでは、`AGENTS.md` の「Linearの叩き方」に `./linear-api --harness` を指定しています。macOS のキーチェーンで、サービス名 `codex-linear-api-readonly` に読み取り用の鍵を1件だけ登録します。登録や交換の後は、次のコマンドで本人のメールアドレスと組織 ID が一致するか確認します。権限の範囲は Linear の管理画面で確認してください。
 
 ```sh
-curl --fail-with-body --silent --show-error -X POST https://api.linear.app/graphql -H "Authorization: $LINEAR_API_KEY" -H 'Content-Type: application/json' --data-binary @-
+./linear-api --check --account 'user@example.com' --organization '組織のID'
 ```
+
+`./linear-api` は標準入力から JSON を受け取ります。`query` は必須で、`variables` と `operationName` を追加できます。入力は最大 1 MiB です。書き込み、保存済みの問い合わせの指定、重複した項目、構文を確認できない入力は認証前に拒否されます。`--harness` を付けると、課題、依存関係、マイルストーンを読むために `harness` で定義された3種類の問い合わせだけが送信されます。
+
+```sh
+printf '%s\n' '{"query":"query { viewer { id } }"}' | ./linear-api
+```
+
+導入先では、同じ形式の JSON を標準入力で受け取る読み取り専用コマンドを「Linearの叩き方」に指定します。直接通信する場合は、この項目にバッククォートを使わず「環境変数 LINEAR_READ_ONLY_API_KEY」と書き、実行環境にその変数を設定します。鍵をコマンドの引数やファイルに書く必要はありません。従来の `LINEAR_API_KEY` は使われません。
+
+認証から応答の読み取りまでの制限時間は60秒で、キーチェーンの読み取りは最長15秒です。`harness` では全ページで60秒を共有します。応答は1回につき最大 8 MiB です。開始・停止時の処理は、受入の待機を含めて既定で285秒までです。`HARNESS_HOOK_TIMEOUT` で短縮できます。取得に失敗すると「未確認」と表示され、途中までの結果は破棄されます。通常の `check` は作業を止めず、`check --wellformed` は終了コード1を返します。`gate` は比較する版や受入の実行結果を取得できないと失敗します。
 
 Codexは、人がそのリポジトリを信頼し、フックを確認するまで、フックを走らせない（初回だけ）。信頼されていないリポジトリのフックは、読まれもしない。
 
@@ -35,7 +47,7 @@ Codexのサンドボックスの中からは、`.codex` に書けない。既定
 
 頼む前に人が `harness setup` を走らせて commit しておくと、フックの登録は済んでいる。入口が無い間、フックは何も出さない。建てたセッションが止まるとき、停止のフックが外で建て終わりを判定し、整っていなければ名指しして止める（同じ理由は2回まで）。エージェントが中から Linear に届かなくても、人を待たずに建て終わる（commit をサンドボックスに許しているとき）。
 
-このリポジトリの `AGENTS.md`、`DESIGN.md`、`accept/`、`tests/`、`experiments/` は導入先へコピーしない。
+このリポジトリの `linear-api`、`linear_api.py`、`AGENTS.md`、`DESIGN.md`、`accept/`、`tests/`、`experiments/` は導入先へコピーしない。
 
 外すときは、置いたフォルダ、`AGENTS.md` の `## 進め方`、`.claude/settings.json` と `.codex/hooks.json` にある `harness` の登録、`.github/workflows/accept.yml`、このリポジトリの置き場（`.git/harness` と、`TMPDIR`・`/tmp` の `harness-…`。`HARNESS_STORE` を指定した場合はその中の `harness-…`）を消す。
 
@@ -44,14 +56,14 @@ Codexのサンドボックスの中からは、`.codex` に書けない。既定
 | いつ | 何が起きるか |
 |---|---|
 | 建てた直後 | 前線は、受入を見直すIssue。自動の受入を持つIssueは全部それを待つので、次に入るセッションは、実装より先に受入を攻める |
-| セッションを開始する | main の受入結果とLinearから導出した現在地が、文脈に入る。受入が、フックの待つ時間（既定 240 秒）に終わらなければ、走らせたまま現在地を渡し、終わった結果は次の呼び出しが使う |
+| セッションを開始する | main の受入結果とLinearから確認した現在地が、文脈に入る。受入が、フックの待つ時間（既定 240 秒）に終わらなければ、走らせたまま現在地を渡し、終わった結果は次の呼び出しが使う |
 | 止まろうとする | このセッションで生じたLinearと現実の食い違いが残っていれば、名指しされて止まれない。同じ理由で止められるのは2回まで |
 | main に入れようとする | 緑だった受入が赤になる・消える変更は、CIが失敗する。その検査を main の必須チェックにしていれば、マージを止める |
 
 現在地は、たとえばこう出る。
 
 ```
-現在地（導出 main@4ad8908）
+現在地（基準 main@4ad8908）
 受入  緑 12 ／ 赤 1 ／ 未実装 3
 前線  MAT-530 予約の一覧（In Progress、ブランチ mat-530-list（main より 3 先））
       MAT-531 予約の取消（Todo）
@@ -70,6 +82,21 @@ Codexのサンドボックスの中からは、`.codex` に書けない。既定
 - このリポジトリの `skills/` は、Claude Code も Codex もスキルを探さない場所。`~/.claude/skills/` と `~/.codex/skills/` には置いていない。このリポジトリ自身は、機構だけを自分に適用している
 
 前の版（3スキル＋182行の共通契約＋Hook）は 2026-09-23 に配布され、2026-10-14 に他の開発への干渉を理由に撤去された。
+
+## テストの実行
+
+次のコマンドで Python 版と Rust 版を検査できます。Linear の応答と認証情報の取得にはテスト用の処理を使います。Rust 版のビルドには依存パッケージのローカルキャッシュが必要です。
+
+```sh
+python3 experiments/rust-harness/tests/regression.py --python
+cd experiments/rust-harness
+cargo test --release --locked --offline
+cargo build --release --locked --offline
+python3 tests/parity.py
+python3 tests/regression.py
+```
+
+`regression.py` には実行件数、Rust の単体テストで代替した件数、スキップ件数が別々に表示されます。Codex 本体がないときは、本体を使うテストがスキップされます。読み取り専用コマンドのテストは Python 版で実行されます。
 
 ## 確かめたこと
 

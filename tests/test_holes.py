@@ -13,6 +13,7 @@ import signal
 import subprocess
 import time
 import unittest
+from shlex import quote
 from unittest.mock import patch
 
 import tests.test_harness as base
@@ -172,10 +173,10 @@ class InterruptedAcceptanceTest(unittest.TestCase):
         self.w = w = base.World()
         self.addCleanup(w.close)
         pidfile = os.path.join(w.dir, "pid")
-        w.write("accept/DEMO-1_check", '#!/bin/sh\necho $$ > "$PIDFILE"\nexec sleep 50\n', True)
+        w.write("accept/DEMO-1_check", f"#!/bin/sh\necho $$ > {quote(pidfile)}\nexec sleep 50\n", True)
         process = subprocess.Popen([base.HARNESS, "accept"], cwd=w.repo, start_new_session=True,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                   env={**base.ENV, "PIDFILE": pidfile, "HARNESS_TIMEOUT": "60"})
+                                   env={**base.ENV, "HARNESS_TIMEOUT": "60"})
         child = None
         try:
             def started():
