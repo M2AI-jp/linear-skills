@@ -495,7 +495,10 @@ def self_review(w):
 def built_review(w):
     w.run("setup")
     sha = w.one(False)
-    w.linear([w.auto_issue(sha, "unstarted", {"DEMO-0": "completed"}), REVIEW, HUMAN])
+    pending = w.auto_issue(sha, "unstarted", {"DEMO-0": "completed"})
+    w.linear([pending, REVIEW, HUMAN])
+    w.run("check --wellformed", "見直しの完了時刻を確認できません", rc=1)
+    w.linear([pending, {**REVIEW, "completedAt": "2027-01-01T00:00:00.500Z"}, HUMAN])
     w.run("check --wellformed", "受入の見直しが、建てたセッションのうちに閉じている", rc=1)
 
 
