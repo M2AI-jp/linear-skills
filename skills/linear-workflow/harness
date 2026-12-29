@@ -47,7 +47,7 @@ import selectors
 import stat
 import fcntl
 import signal
-import calendar
+from datetime import datetime
 import json
 import os
 import re
@@ -1168,6 +1168,20 @@ def self_reviews(repo, d, state):
     return out
 
 
+def closed_at(value):
+    # 完了時刻の秒未満と時差を残して、セッション開始と同じ単位にそろえる。
+    match = re.fullmatch(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
+                         r"(?:\.([0-9]+))?(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", value or "")
+    if not match:
+        return None
+    stamp, fraction, zone = match.groups()
+    try:
+        seconds = datetime.fromisoformat(stamp + ("+00:00" if zone == "Z" else zone)).timestamp()
+    except ValueError:
+        return None
+    return seconds + float("0." + (fraction or "0")[:9])
+
+
 def built_reviews(repo, d):
     """建てたセッションが、自分で見直しを閉じて終えていないか。建て終わりの判定だけが見る。"""
     out, sessions = [], repo.sessions()
@@ -1179,10 +1193,10 @@ def built_reviews(repo, d):
                  for t in [repo.git("show", "-s", "--format=%ct", sha)[1]] if t.isdigit()]
         if not waiting or not times or any(x["type"] != "unstarted" for x in waiting):
             continue                                        # もう着手している。建て終わりの話ではない
-        try:
-            closed = calendar.timegm(time.strptime((r.get("done_at") or "")[:19], "%Y-%m-%dT%H:%M:%S"))
-        except ValueError:
-            closed = time.time()
+        closed = closed_at(r.get("done_at"))
+        if closed is None:
+            out.append(f"{r['id']} 見直しの完了時刻を確認できません。Linear の completedAt と時差を確認してください。")
+            continue
         if not any(max(times) < started <= closed for started in sessions):   # 受入が置かれてから閉じるまでに始まったセッションが無い
             out.append(f"{r['id']} 受入の見直しが、建てたセッションのうちに閉じている。開き直して、次のセッションに任せる")
     return out

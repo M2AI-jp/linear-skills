@@ -5,6 +5,7 @@
 import json
 import time
 import unittest
+from unittest.mock import patch
 
 import tests.test_harness as base
 from tests.test_harness import issue
@@ -115,6 +116,41 @@ class SelfReviewTest(unittest.TestCase):
         w.linear(self.issues("completed", sha, closed_at=iso(5)))   # 見直しを閉じた
         rc, out = w.run("check", "--wellformed")
         self.assertEqual(rc, 0, out)
+
+    def test_review_completion_across_new_year(self):
+        w = self.w
+        with patch.dict(base.ENV, GIT_COMMITTER_DATE="2026-12-31T23:59:59Z"):
+            sha = self.build()
+        midnight = 1798761600  # 2027-01-01 00:00:00 UTC
+        for started, closed, allowed in (
+            (midnight + 0.25, "2027-01-01T00:00:00.500Z", True),
+            (midnight + 0.75, "2027-01-01T00:00:00.500Z", False),
+            (midnight + 0.25, "2027-01-01T08:59:59.999+09:00", False),
+            (midnight + 0.25, "2026-12-31T19:00:01-05:00", True),
+        ):
+            with self.subTest(started=started, closed=closed):
+                w.write(".git/harness/session/reviewer", json.dumps({"started": started}))
+                issues = self.issues("completed", sha)
+                issues[2]["completedAt"] = closed
+                w.linear(issues)
+                rc, out = w.run("check", "--wellformed")
+                self.assertEqual(rc, 0 if allowed else 1, out)
+                if not allowed:
+                    self.assertIn(BUILT, out)
+
+    def test_unknown_review_completion_does_not_use_the_current_time(self):
+        w = self.w
+        with patch.dict(base.ENV, GIT_COMMITTER_DATE="2025-12-31T23:59:59Z"):
+            sha = self.build()
+        w.write(".git/harness/session/reviewer", json.dumps({"started": 1767225600.25}))
+        for closed in (None, "2026-02-30T00:00:00Z", "2026-01-01T00:01:00"):
+            with self.subTest(closed=closed):
+                issues = self.issues("completed", sha)
+                issues[2]["completedAt"] = closed
+                w.linear(issues)
+                rc, out = w.run("check", "--wellformed")
+                self.assertEqual(rc, 1, out)
+                self.assertIn("DEMO-9 見直しの完了時刻を確認できません", out)
 
     def test_progress_ends_the_build_time_question(self):
         w = self.w

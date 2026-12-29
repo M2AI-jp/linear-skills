@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+chrono = { version = "0.4", default-features = false }
 libc = "0.2"
 regex = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
