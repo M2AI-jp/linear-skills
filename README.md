@@ -1,8 +1,16 @@
 # linear-workflow
 
-リポジトリの仕事を Linear で進めるためのメタハーネス。1文の意図から、そのリポジトリ専用のハーネス（入口・受入・フック・統合の門）を建てる。建てたあとは、入口と機構が進行を運ぶ。
+クラウド版 Linear の課題と Git の変更を照合する仕組みを、リポジトリごとに導入できます。ご利用の環境に複数のツールがある場合は、課題の保存先と目的で選んでください。
 
-配布物は2つ。
+| 保存先と目的 | 使うもの |
+|---|---|
+| 手元の台帳で課題や完了条件を管理する | `aios-linear`。手元の課題をクラウドに転記しません。 |
+| クラウド版 Linear で既存の課題を検索する | `linear-cli` の `linear-api`。検索だけなら導入作業は不要です。 |
+| クラウド版 Linear とリポジトリを連携させる、または連携を修正する | このリポジトリの `linear-workflow`。課題の完了条件と自動検査を結び付けます。 |
+
+保存先が不明な場合は依頼者に確認します。クラウドの更新には利用者の明示的な許可が必要です。このリポジトリ内の `./linear-api --harness` は自動検査用の読み取り専用コマンドです。共有の `linear-api` とは引数と用途が異なります。
+
+## 配布するファイル
 
 - [skills/linear-workflow/SKILL.md](skills/linear-workflow/SKILL.md): 建てる・引き直すの手順。判断が要るところ
 - `skills/linear-workflow/harness`: 現在地の確認と統合の判定。Python 3 の標準ライブラリだけで動く。モデルを呼ばず、Linearには書かない
@@ -16,7 +24,7 @@
 前提は Python 3.8 以上と git。
 
 1. `skills/linear-workflow/` を、導入先リポジトリの `.claude/skills/linear-workflow/`（Claude Code）か `.agents/skills/linear-workflow/`（Codex）へフォルダごと置いて commit する
-2. そのリポジトリで「Linearで進められるようにして」と頼む。エージェントが Project・Milestone・Issue・受入を作り、`AGENTS.md` に入口を書き、`harness setup` でフックとCIを登録する
+2. そのリポジトリで、クラウド版 Linear への課題作成と連携の設定を依頼する。エージェントが Project・Milestone・Issue・受入を作り、`AGENTS.md` に入口を書き、`harness setup` でフックとCIを登録する
 3. `harness check --wellformed` が「整っている」と出れば、建て終わり
 
 GitHub に置くなら、`harness setup` が作った CI の検査（`gate`）を、人が main の必須チェックにする。必須チェックにしなければ、緑だった受入を赤にする変更も、赤いままマージできる。
@@ -43,9 +51,9 @@ printf '%s\n' '{"query":"query { viewer { id } }"}' | ./linear-api
 
 Codexは、人がそのリポジトリを信頼し、フックを確認するまで、フックを走らせない（初回だけ）。信頼されていないリポジトリのフックは、読まれもしない。
 
-Codexのサンドボックスの中からは、`.codex` に書けない。既定では `.git` にも書けず、ネットワークにも届かない。だから Codex で建てるときは、`harness setup` と commit を、人がサンドボックスの外で通す（承認する）必要がある。`harness setup` は書けなかったファイルを言い、建て終わりの判定は、スキルを置いた側のフックが登録されるまで通らない。エージェントが中で走らせる `harness` は、Linear に届かない。そのとき `harness` は、外で走らせるように言う。フックは外で動くので、開始時の現在地と停止の門は届く。エージェントが Linear に書くのは、Linear MCP か、外で通したコマンド。
+Codex で書き込める場所や通信先は実行環境によって異なります。`.codex` や `.git` への書き込みが制限されているときは、許可された環境で `harness setup` と commit を実行してください。通信できないときは、接続できる環境で `harness check --wellformed` を実行してください。フックの登録だけでは Linear への接続を確認できません。
 
-頼む前に人が `harness setup` を走らせて commit しておくと、フックの登録は済んでいる。入口が無い間、フックは何も出さない。建てたセッションが止まるとき、停止のフックが外で建て終わりを判定し、整っていなければ名指しして止める（同じ理由は2回まで）。エージェントが中から Linear に届かなくても、人を待たずに建て終わる（commit をサンドボックスに許しているとき）。
+見直しがすでに完了していて実装が未着手の場合は、完了条件の登録後から見直しの完了時刻までにセッションの開始記録があるかを検査します。完了時刻の時差と秒未満の値も比較に使われます。時刻が欠けている場合や時差を確認できない場合は検査に失敗するので、Linear の `completedAt` を確認してください。
 
 このリポジトリの `linear-api`、`linear_api.py`、`AGENTS.md`、`DESIGN.md`、`accept/`、`tests/`、`experiments/` は導入先へコピーしない。
 

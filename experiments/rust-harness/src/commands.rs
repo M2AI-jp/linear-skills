@@ -371,17 +371,11 @@ pub(crate) fn linear_hint(mut message: String) -> String {
 }
 
 fn closed_at(timestamp: &str) -> Option<f64> {
-    // Python 版と同じく、Linear の UTC 時刻を秒まで読む。
-    let stamp = CString::new(timestamp.get(..19)?).ok()?;
-    // SAFETY: stamp と書式は NUL 終端。tm はここで初期化し strptime と timegm に順に貸す。
-    unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        let end = libc::strptime(stamp.as_ptr(), c"%Y-%m-%dT%H:%M:%S".as_ptr(), &mut tm);
-        if end.is_null() || *end != 0 {
-            return None;
-        }
-        Some(libc::timegm(&mut tm) as f64)
+    let t = chrono::DateTime::parse_from_rfc3339(timestamp).ok()?;
+    if t.timestamp_subsec_nanos() >= 1_000_000_000 || timestamp.starts_with("0000-") {
+        return None;
     }
+    Some(t.timestamp() as f64 + f64::from(t.timestamp_subsec_nanos()) / 1e9)
 }
 
 fn built_reviews(repo: &Repo, issues: &[Value]) -> Vec<String> {
@@ -411,7 +405,10 @@ fn built_reviews(repo: &Repo, issues: &[Value]) -> Vec<String> {
             })
             .max();
         let Some(last) = last else { continue };
-        let closed = closed_at(s(&review["done_at"])).unwrap_or_else(now);
+        let Some(closed) = closed_at(s(&review["done_at"])) else {
+            faults.push(format!("{} 見直しの完了時刻を確認できません。Linear の completedAt と時差を確認してください。", s(&review["id"])));
+            continue;
+        };
         if !sessions
             .iter()
             .any(|&started| (last as f64) < started && started <= closed)
@@ -578,7 +575,7 @@ mod tests {
 
     #[test]
     fn review_uses_utc_seconds() {
-        assert_eq!(closed_at("1970-01-01T00:00:01.999Z"), Some(1.0));
+        assert_eq!(closed_at("1970-01-01T00:00:01.999Z"), Some(1.999));
         assert_eq!(closed_at(""), None);
     }
 }
